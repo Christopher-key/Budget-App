@@ -1,6 +1,6 @@
 import { CosmosClient, type Container, type OperationInput, type JSONObject } from '@azure/cosmos';
 import { DefaultAzureCredential } from '@azure/identity';
-import { ApiError, type AccessRecord, type LedgerRecord, type Repository, type Snapshot } from './types.js';
+import { ApiError, type AccessRecord, type ArchiveAccountRecord, type LedgerRecord, type Repository, type Snapshot } from './types.js';
 
 function status(error: unknown): number | undefined {
   if (error && typeof error === 'object' && 'code' in error) return Number(error.code);
@@ -31,12 +31,13 @@ export class CosmosRepository implements Repository {
         const record = response.resource as AccessRecord & { _etag?: string };
         access = { id: 'access', ownerId, state: record.state, epoch: record.epoch, version: record.version,
           revision: record.revision, credentials: record.credentials, sessions: record.sessions,
-          verifier: record.verifier, failures: record.failures, grants: record.grants, badAttempts: record.badAttempts };
+          verifier: record.verifier, failures: record.failures, grants: record.grants, badAttempts: record.badAttempts,
+          archive: record.archive, failureEvidence: record.failureEvidence };
         etag = record._etag ?? response.etag ?? null;
         if (!etag) throw new Error('Missing version');
       }
     } catch (error) { if (status(error) !== 404) throw error; }
-    if (includeLedger && access?.state === 'locked') {
+    if (includeLedger && (access?.state === 'locked' || access?.state === 'archived')) {
       try {
         const response = await this.container.item('ledger', ownerId).read<LedgerRecord>();
         if (response.resource) {
@@ -46,6 +47,22 @@ export class CosmosRepository implements Repository {
       } catch (error) { if (status(error) !== 404) throw error; }
     }
     return { access, ledger, etag };
+  }
+  async listArchives(pendingOnly = false): Promise<ArchiveAccountRecord[]> {
+    // Explicit metadata projection keeps credentials and ciphertext out of the
+    // review/notification path, including the data returned by Cosmos itself.
+    const query = `SELECT TOP 100 c.ownerId AS accountId, c.archive.id AS archiveId,
+      c.archive.archivedAt AS archivedAt, c.archive.status AS status,
+      c.archive.assessment AS assessment, c.archive.signals AS signals,
+      c.archive.failedAttempts AS failedAttempts, c.version AS version,
+      c.archive.reviewedAt AS reviewedAt, c.archive.resolution AS resolution
+      FROM c WHERE c.id = 'access' AND IS_DEFINED(c.archive)
+      AND (c.archive.status = 'archived' OR c.archive.status = 'reopened')${pendingOnly
+        ? ' AND c.archive.notificationPending = true' : " AND c.state = 'archived'"}`;
+    const response = await this.container.items.query<ArchiveAccountRecord>({ query }, {
+      enableScanInQuery: true, maxItemCount: 100,
+    }).fetchAll();
+    return response.resources.slice(0, 100);
   }
   async commit(ownerId: string, expectedETag: string | null, access: AccessRecord,
     ledger: LedgerRecord | null | undefined): Promise<boolean> {
@@ -92,6 +109,20 @@ export class MemoryRepository implements Repository {
     const snapshot = structuredClone(this.records.get(ownerId) ?? { access: null, ledger: null, etag: null });
     if (!includeLedger) snapshot.ledger = null;
     return snapshot;
+  }
+  async listArchives(pendingOnly = false): Promise<ArchiveAccountRecord[]> {
+    const records: ArchiveAccountRecord[] = [];
+    for (const { access } of this.records.values()) {
+      const archive = access?.archive;
+      if (!access || !archive || (pendingOnly ? !archive.notificationPending : access.state !== 'archived')) continue;
+      records.push({ accountId: access.ownerId, archiveId: archive.id, archivedAt: archive.archivedAt,
+        status: archive.status, assessment: archive.assessment, signals: [...archive.signals],
+        failedAttempts: archive.failedAttempts, version: access.version,
+        ...(archive.reviewedAt === undefined ? {} : { reviewedAt: archive.reviewedAt }),
+        ...(archive.resolution === undefined ? {} : { resolution: archive.resolution }) });
+      if (records.length === 100) break;
+    }
+    return records;
   }
   async commit(ownerId: string, expectedETag: string | null, access: AccessRecord,
     ledger: LedgerRecord | null | undefined): Promise<boolean> {

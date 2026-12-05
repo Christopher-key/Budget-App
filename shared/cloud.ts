@@ -17,8 +17,9 @@ export interface LoginRequest { username: string; proof: string }
 export interface EncryptedBudgetEnvelope {
   epoch: number; revision: number; payload: CipherBlob;
 }
+export interface PasswordUnlockRequest { proof: string; attemptId: string }
 export interface EncryptedSetupRequest {
-  pin: string; expectedEpoch: number; startEmpty: true; payload: CipherBlob;
+  proof: string; attemptId: string; expectedEpoch: number; startEmpty: true; payload: CipherBlob;
 }
 export const keyContext = (accountId: string) => `budget-key:v1:${accountId}`;
 export const ledgerContext = (accountId: string, epoch: number, revision: number) =>

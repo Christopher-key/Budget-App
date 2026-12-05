@@ -1,10 +1,12 @@
 import type { AuthParameters, AuthResponse, RegistrationRequest } from '../../shared/cloud.js';
 import { isServiceFailure, SecurityMonitor, ServiceSecurityError, type SecurityConfig } from './security.js';
-import { createDataKey, decode, normalizeUsername, PASSWORD_ITERATIONS, passwordKeys, randomSalt, unwrapDataKey, validateBlob, validatePassword } from './crypto.js';
+import { createDataKey, decode, normalizeUsername, PASSWORD_ITERATIONS, passwordKeys, randomSalt, unwrapDataKey, validateBlob, validatePassword, validatePasswordInput } from './crypto.js';
 
 export interface PublicConfig extends SecurityConfig { configured: true; apiBaseUrl: string }
 /** Never persist this object: both the opaque bearer and nonextractable key stay in memory. */
-export interface AuthSession { accessToken: string; expiresAt: number; accountId: string; dataKey: CryptoKey }
+export interface AuthSession { accessToken: string; expiresAt: number; accountId: string; dataKey: CryptoKey; passwordSalt: string }
+export const ACCOUNT_ARCHIVED_MESSAGE = 'Account locked pending administrator review for security purposes.';
+export const SECURITY_UPDATE_MESSAGE = 'Security update in progress. Please try again shortly.';
 export class AuthError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
@@ -30,12 +32,32 @@ export function validatePublicConfig(value: unknown): PublicConfig | null {
 function failure(code: string): AuthError | ServiceSecurityError {
   if (isServiceFailure(code)) return new ServiceSecurityError(code);
   switch (code) {
+  case 'ACCOUNT_ARCHIVED': return new AuthError(code, ACCOUNT_ARCHIVED_MESSAGE);
   case 'AUTH_REQUIRED': case 'INVALID_CREDENTIALS': case 'INVALID_LOGIN': return new AuthError(code, 'The username or password is incorrect.');
   case 'ACCOUNT_UNAVAILABLE': case 'ACCOUNT_EXISTS': return new AuthError(code, 'That username is unavailable. Choose another username.');
   case 'RATE_LIMITED': return new AuthError(code, 'Too many attempts. Wait a few minutes before trying again.');
   case 'INVALID_DATA': return new AuthError(code, 'Check your username and password, then try again.');
   default: return new AuthError('UNAVAILABLE', 'The secure connection is unavailable. Please try again.');
   }
+}
+async function requirePasswordPolicy(config: PublicConfig, fetcher: typeof fetch, security?: SecurityMonitor, operation?: ReturnType<SecurityMonitor['operation']>): Promise<void> {
+  const unavailable = () => new AuthError('SECURITY_UPDATE', SECURITY_UPDATE_MESSAGE);
+  let response: Response;
+  try {
+    operation?.assertOpen();
+    response = await fetcher(config.apiBaseUrl + '/api/security/policy', {
+      method: 'GET', credentials: 'omit', cache: 'no-store', redirect: 'error', signal: operation?.signal,
+    });
+  } catch { operation?.assertOpen(); throw unavailable(); }
+  let value: any;
+  try { value = await response.json(); } catch { operation?.assertOpen(); throw unavailable(); }
+  operation?.assertOpen();
+  if (!response.ok) {
+    security?.reportFailure(value?.code);
+    if (isServiceFailure(value?.code)) throw failure(value.code);
+    throw unavailable();
+  }
+  if (value?.policyVersion !== 2 || value?.passwordUnlock !== true || value?.archiveOnFailures !== true) throw unavailable();
 }
 async function post<T>(config: PublicConfig, path: string, body: unknown, fetcher: typeof fetch, security?: SecurityMonitor, operation?: ReturnType<SecurityMonitor['operation']>): Promise<T> {
   operation?.assertOpen();
@@ -81,7 +103,7 @@ export async function authenticate(config: PublicConfig, username: string, passw
   const operation = security?.operation();
   try {
   if (!validatePublicConfig(config)) throw failure('UNAVAILABLE');
-  try { username = normalizeUsername(username); validatePassword(password); }
+  try { username = normalizeUsername(username); if (create) validatePassword(password); else validatePasswordInput(password); }
   catch (error) { throw new AuthError('INVALID_DATA', error instanceof Error ? error.message : 'Check your username and password.'); }
   const provided = parameters(await post<unknown>(config, 'parameters', { username }, fetcher, security, operation));
   const expected = create ? { ...provided, salt: randomSalt() } : provided;
@@ -95,10 +117,11 @@ export async function authenticate(config: PublicConfig, username: string, passw
   } else {
     response = sessionResponse(await post<unknown>(config, 'login', { username, proof: keys.proof }, fetcher, security, operation), expected);
   }
+  await requirePasswordPolicy(config, fetcher, security, operation);
   try {
     const dataKey = await unwrapDataKey(keys.wrappingKey, response.wrappedKey, response.accountId);
     operation?.assertOpen();
-    return { accessToken: response.token, expiresAt: Date.parse(response.expiresAt), accountId: response.accountId, dataKey };
+    return { accessToken: response.token, expiresAt: Date.parse(response.expiresAt), accountId: response.accountId, dataKey, passwordSalt: expected.salt };
   } catch (error) { if (error instanceof ServiceSecurityError) throw error; throw new AuthError('INVALID_ENCRYPTION', 'Your encrypted account could not be opened. No records have been changed.'); }
   } finally { operation?.release(); }
 }

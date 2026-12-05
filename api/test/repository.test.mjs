@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CosmosRepository } from '../dist/api/src/repository.js';
+import { CosmosRepository, MemoryRepository } from '../dist/api/src/repository.js';
 
 const owner = 'synthetic-owner';
 const access = { id: 'access', ownerId: owner, state: 'locked', epoch: 1, version: 1, revision: 0 };
@@ -126,4 +126,72 @@ test('Cosmos rate counters share atomic persistent buckets and expire without st
   assert.ok(calls.every(call => call.partition === 'rate:opaque-source'));
   assert.ok(calls.slice(1).every(call => call.operations[0].ifMatch));
   assert.deepEqual(Object.keys(counter).sort(), ['_etag', 'count', 'id', 'ownerId', 'start', 'ttl']);
+});
+
+const archive = { id: 'ab79bef2-994e-4381-a3f7-341093164276', archivedAt: '2026-12-01T01:00:00.000Z',
+  priorState: 'locked', assessment: 'undetermined', signals: [], failedAttempts: 3,
+  notificationPending: true, status: 'archived' };
+const archivedAccess = { ...access, state: 'archived', archive,
+  failureEvidence: { firstAt: '2026-12-01T00:59:50.000Z', lastAt: archive.archivedAt,
+    sourceTags: ['opaque-source-hmac'], unknownSource: true },
+  credentials: { salt: 'private-salt', verifier: { salt: 'private-verifier-salt', hash: 'private-hash' }, wrappedKey: payload } };
+
+test('Cosmos archive reads preserve metadata and encrypted ledger without rewriting their epoch or revision', async () => {
+  const reads = [];
+  const repository = new CosmosRepository({ item(id, partition) {
+    reads.push({ id, partition });
+    return { async read() { return { resource: id === 'access' ? { ...archivedAccess, _etag: 'archived-version' } : ledger }; } };
+  } });
+  const full = await repository.read(owner);
+  assert.deepEqual(full.access.archive, archive);
+  assert.deepEqual(full.access.failureEvidence, archivedAccess.failureEvidence);
+  assert.deepEqual(full.access.credentials, archivedAccess.credentials);
+  assert.deepEqual(full.ledger, ledger);
+  assert.equal(full.access.epoch, access.epoch);
+  assert.equal(full.access.revision, access.revision);
+  assert.deepEqual(reads, [{ id: 'access', partition: owner }, { id: 'ledger', partition: owner }]);
+});
+
+test('Cosmos archive listing projects bounded metadata only and supports pending reopened notifications', async () => {
+  const calls = [];
+  const resources = Array.from({ length: 101 }, (_, index) => ({ accountId: `account-${index}` }));
+  const repository = new CosmosRepository({ items: { query(statement, options) {
+    calls.push({ statement, options });
+    return { async fetchAll() { return { resources }; } };
+  } } });
+  assert.equal((await repository.listArchives()).length, 100);
+  assert.equal((await repository.listArchives(true)).length, 100);
+  for (const { statement, options } of calls) {
+    assert.match(statement.query, /SELECT TOP 100 /);
+    assert.match(statement.query, /c\.ownerId AS accountId/);
+    assert.match(statement.query, /c\.archive\.id AS archiveId/);
+    assert.match(statement.query, /c\.version AS version/);
+    assert.match(statement.query, /c\.archive\.status = 'reopened'/);
+    assert.doesNotMatch(statement.query, /\*|credentials|verifier|wrappedKey|payload|ledger|ORDER BY/i);
+    assert.deepEqual(options, { enableScanInQuery: true, maxItemCount: 100 });
+  }
+  assert.doesNotMatch(calls[0].statement.query, /notificationPending/);
+  assert.match(calls[0].statement.query, /c\.state = 'archived'/);
+  assert.match(calls[1].statement.query, /c\.archive\.notificationPending = true/);
+});
+
+test('memory archive listing filters pending notifications, bounds results, and exposes no credentials or ciphertext', async () => {
+  const repository = new MemoryRepository();
+  const reviewedAt = '2026-12-01T02:00:00.000Z';
+  await repository.commit(owner, null, { ...archivedAccess, state: 'locked',
+    archive: { ...archive, status: 'reopened', reviewedAt, resolution: 'user-error' } }, ledger);
+  await repository.commit('not-pending', null, { ...archivedAccess, ownerId: 'not-pending',
+    archive: { ...archive, notificationPending: false } }, undefined);
+  const [record] = await repository.listArchives(true);
+  assert.deepEqual(record, { accountId: owner, archiveId: archive.id, archivedAt: archive.archivedAt,
+    status: 'reopened', assessment: archive.assessment, signals: [], failedAttempts: 3,
+    version: access.version, reviewedAt, resolution: 'user-error' });
+  record.signals.push('mutated-response');
+  assert.deepEqual((await repository.read(owner, false)).access.archive.signals, []);
+  assert.equal((await repository.listArchives()).length, 1);
+  for (let index = 0; index < 101; index++) {
+    await repository.commit(`owner-${index}`, null, { ...archivedAccess, ownerId: `owner-${index}` }, undefined);
+  }
+  assert.equal((await repository.listArchives()).length, 100);
+  assert.equal((await repository.listArchives(true)).length, 100);
 });

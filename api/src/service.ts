@@ -1,25 +1,20 @@
 import { randomBytes } from 'node:crypto';
-import { MAX_FAILED_PASSCODES, type AccountStatus, type UnlockResponse } from '../../shared/contracts.js';
-import type { EncryptedBudgetEnvelope } from '../../shared/cloud.js';
+import { type AccountStatus, type UnlockResponse } from '../../shared/contracts.js';
+import { failedPassword, passwordAttempt, successfulPassword } from './account-security.js';
+import type { CipherBlob, EncryptedBudgetEnvelope } from '../../shared/cloud.js';
 import { ApiError, type AccessRecord, type Grant, type Identity, type Repository, type Snapshot } from './types.js';
-import { base64url, cipher, constantEqual, counter, derive, digest, keyedHash, requireSession, serverSecret, verifier } from './security.js';
-
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function pin(value: unknown): asserts value is string {
-  if (typeof value !== 'string' || !/^\d{4}$/.test(value)) throw new ApiError(400, 'INVALID_DATA');
-}
+import { base64url, cipher, constantEqual, counter, derive, digest, keyedHash, requireSession, serverSecret } from './security.js';
 
 export class BudgetService {
   constructor(private readonly repository: Repository, private readonly now: () => number = Date.now,
     private readonly attemptKey: string = serverSecret(process.env.AUTH_PEPPER)) {}
-  private pinSecret(value: string) { return keyedHash(this.attemptKey, 'pin', value); }
+  private proofSecret(value: string) { return keyedHash(this.attemptKey, 'proof', value); }
   private authenticated(snapshot: Snapshot, identity: Identity): AccessRecord {
     return requireSession(snapshot.access, identity, this.now());
   }
   private active(snapshot: Snapshot, identity: Identity): AccessRecord {
     const access = this.authenticated(snapshot, identity);
     if (access.state !== 'locked') throw new ApiError(409, 'SETUP_REQUIRED');
-    if (!access.verifier) throw new ApiError(503, 'UNAVAILABLE');
     return access;
   }
   async status(identity: Identity): Promise<AccountStatus & { revision: number }> {
@@ -44,65 +39,56 @@ export class BudgetService {
   }
   private async work(identity: Identity) {
     const now = this.now();
-    if (!await this.repository.consumeRate(digest('pin-work:' + identity.ownerId), 20, 60_000, now) ||
-        !await this.repository.consumeRate('global-pin-work', 120, 60_000, now)) throw new ApiError(429, 'RATE_LIMITED');
+    if (!await this.repository.consumeRate(digest('password-work:' + identity.ownerId), 20, 60_000, now) ||
+        !await this.repository.consumeRate('global-password-work', 120, 60_000, now)) throw new ApiError(429, 'RATE_LIMITED');
   }
-  async setup(identity: Identity, input: { pin?: unknown; expectedEpoch?: unknown; startEmpty?: unknown; payload?: unknown }): Promise<UnlockResponse> {
-    pin(input.pin); counter(input.expectedEpoch);
+  async setup(identity: Identity, input: { proof?: unknown; attemptId?: unknown; expectedEpoch?: unknown; startEmpty?: unknown; payload?: unknown }, source = 'unavailable'): Promise<UnlockResponse> {
+    counter(input.expectedEpoch);
     if (input.startEmpty !== true) throw new ApiError(400, 'INVALID_DATA');
     const payload = cipher(input.payload);
-    const first = await this.repository.read(identity.ownerId, false), initial = this.authenticated(first, identity);
-    if (initial.state !== 'new') throw new ApiError(409, 'REVISION_CONFLICT');
-    if (initial.epoch !== input.expectedEpoch) throw new ApiError(409, 'STALE_EPOCH');
-    await this.work(identity);
-    const saved = await verifier(this.pinSecret(input.pin));
-    for (let retry = 0; retry < 32; retry++) {
-      const snapshot = retry ? await this.repository.read(identity.ownerId, false) : first, previous = this.authenticated(snapshot, identity);
-      if (previous.state !== 'new') throw new ApiError(409, 'REVISION_CONFLICT');
-      if (previous.epoch !== input.expectedEpoch) throw new ApiError(409, 'STALE_EPOCH');
-      const access: AccessRecord = { ...previous, state: 'locked', epoch: input.expectedEpoch + 1,
-        version: previous.version + 1, revision: 0, verifier: saved, failures: 0, grants: [], badAttempts: [] };
-      const issued = this.newGrant(access, identity);
-      if (await this.repository.commit(identity.ownerId, snapshot.etag, issued.access,
-        { id: 'ledger', ownerId: identity.ownerId, epoch: access.epoch, revision: 0, payload })) return issued.response;
-    }
-    throw new ApiError(503, 'UNAVAILABLE');
+    return this.authorize(identity, input, source, { expectedEpoch: input.expectedEpoch, payload });
   }
-  async unlock(identity: Identity, input: { pin?: unknown; attemptId?: unknown }): Promise<UnlockResponse> {
-    pin(input.pin);
-    if (typeof input.attemptId !== 'string' || !uuid.test(input.attemptId)) throw new ApiError(400, 'INVALID_DATA');
-    const attemptId = input.attemptId.toLowerCase(), fingerprint = keyedHash(this.attemptKey, 'pin-attempt', attemptId + '\0' + input.pin);
+  async unlock(identity: Identity, input: { proof?: unknown; attemptId?: unknown }, source = 'unavailable'): Promise<UnlockResponse> {
+    return this.authorize(identity, input, source);
+  }
+  private async authorize(identity: Identity, input: { proof?: unknown; attemptId?: unknown }, source: string,
+    setup?: { expectedEpoch: number; payload: CipherBlob }): Promise<UnlockResponse> {
+    const attempt = passwordAttempt(input, this.attemptKey);
     let permitted = false;
     let computed: { salt: string; hash: string } | undefined;
     for (let retry = 0; retry < 32; retry++) {
-      const snapshot = await this.repository.read(identity.ownerId, false), access = this.active(snapshot, identity);
-      const previous = access.badAttempts?.find(item => item.id === attemptId);
+      const snapshot = await this.repository.read(identity.ownerId, false);
+      const access = setup ? this.authenticated(snapshot, identity) : this.active(snapshot, identity);
+      if (setup) {
+        if (access.state !== 'new') throw new ApiError(409, 'REVISION_CONFLICT');
+        if (access.epoch !== setup.expectedEpoch) throw new ApiError(409, 'STALE_EPOCH');
+      }
+      const previous = access.badAttempts?.find(item => item.id === attempt.id);
       if (previous) {
-        if (!constantEqual(previous.fingerprint, fingerprint)) throw new ApiError(400, 'INVALID_DATA');
-        throw new ApiError(401, 'INCORRECT_PASSCODE');
+        if (!constantEqual(previous.fingerprint, attempt.fingerprint)) throw new ApiError(400, 'INVALID_DATA');
+        throw new ApiError(401, 'INCORRECT_PASSWORD');
       }
       if (!permitted) { await this.work(identity); permitted = true; }
-      const salt = access.verifier!.salt;
-      if (!computed || computed.salt !== salt) computed = { salt, hash: await derive(this.pinSecret(input.pin), salt) };
-      const candidate = computed.hash;
-      if (constantEqual(candidate, access.verifier!.hash)) {
-        const issued = this.newGrant({ ...access, failures: 0 }, identity);
-        if (await this.repository.commit(identity.ownerId, snapshot.etag, issued.access, undefined)) return issued.response;
+      const saved = access.credentials!.verifier;
+      if (!computed || computed.salt !== saved.salt) computed = { salt: saved.salt, hash: await derive(this.proofSecret(attempt.proof), saved.salt) };
+      if (constantEqual(computed.hash, saved.hash)) {
+        const clean = successfulPassword(access);
+        const updated: AccessRecord = setup ? { ...clean, state: 'locked', epoch: access.epoch + 1,
+          revision: 0, grants: [] } : clean;
+        const issued = this.newGrant(updated, identity);
+        const ledger = setup ? { id: 'ledger' as const, ownerId: identity.ownerId, epoch: updated.epoch, revision: 0, payload: setup.payload } : undefined;
+        if (await this.repository.commit(identity.ownerId, snapshot.etag, issued.access, ledger)) return issued.response;
       } else {
-        const failures = (access.failures ?? 0) + 1, erased = failures >= MAX_FAILED_PASSCODES;
-        const updated: AccessRecord = erased ? this.tombstone(access)
-          : { ...access, failures, version: access.version + 1,
-            badAttempts: [...(access.badAttempts ?? []), { id: attemptId, fingerprint }].slice(-64) };
-        // The access record and encrypted ledger are erased in the same CAS transaction.
-        if (await this.repository.commit(identity.ownerId, snapshot.etag, updated, erased ? null : undefined)) {
-          throw erased ? new ApiError(410, 'ACCOUNT_ERASED', updated.epoch) : new ApiError(401, 'INCORRECT_PASSCODE');
+        const updated = failedPassword(access, attempt, this.attemptKey, source, this.now());
+        if (await this.repository.commit(identity.ownerId, snapshot.etag, updated, undefined)) {
+          throw updated.state === 'archived' ? new ApiError(423, 'ACCOUNT_ARCHIVED') : new ApiError(401, 'INCORRECT_PASSWORD');
         }
       }
     }
     throw new ApiError(503, 'UNAVAILABLE');
   }
   private tombstone(access: AccessRecord): AccessRecord {
-    // No username, proof/PIN verifier, wrapped key, session or ciphertext survives.
+    // Manual erasure removes credentials, wrapped keys, sessions and ciphertext.
     return { id: 'access', ownerId: access.ownerId, state: 'erased', epoch: access.epoch + 1,
       version: access.version + 1, revision: 0 };
   }
@@ -143,19 +129,9 @@ export class BudgetService {
     }
     throw new ApiError(503, 'UNAVAILABLE');
   }
-  async changePin(identity: Identity, token: string | undefined, input: { newPin?: unknown }): Promise<UnlockResponse> {
-    pin(input.newPin);
-    const first = await this.repository.read(identity.ownerId, false), initial = this.active(first, identity);
-    this.requireGrant(initial, identity, token, true);
-    await this.work(identity);
-    const saved = await verifier(this.pinSecret(input.newPin));
-    for (let retry = 0; retry < 32; retry++) {
-      const snapshot = retry ? await this.repository.read(identity.ownerId, false) : first, access = this.active(snapshot, identity);
-      this.requireGrant(access, identity, token, true);
-      const issued = this.newGrant({ ...access, verifier: saved, failures: 0, grants: [], badAttempts: [] }, identity);
-      if (await this.repository.commit(identity.ownerId, snapshot.etag, issued.access, undefined)) return issued.response;
-    }
-    throw new ApiError(503, 'UNAVAILABLE');
+  /** Retired route retained only to fail closed during rolling deployments. */
+  async changePin(_identity: Identity, _token: string | undefined, _input: { newPin?: unknown }): Promise<UnlockResponse> {
+    throw new ApiError(404, 'NOT_FOUND');
   }
   async erase(identity: Identity, token: string | undefined, epoch: unknown): Promise<AccountStatus> {
     counter(epoch);

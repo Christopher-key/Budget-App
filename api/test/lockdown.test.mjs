@@ -18,7 +18,7 @@ function memoryControl(state = initial()) {
 }
 process.env.APP_ORIGIN = 'https://budget.example.test';
 const request = (body = {}, token) => ({ method: 'POST', headers: new Headers({ origin: process.env.APP_ORIGIN, 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }), body: new Response(JSON.stringify(body)).body });
-const routes = ['parameters', 'register', 'login', 'logout', 'status', 'setup', 'unlock', 'lock', 'pin', 'erase', 'budget'];
+const routes = ['parameters', 'register', 'login', 'logout', 'status', 'setup', 'unlock', 'lock', 'erase', 'budget'];
 
 test('private security control is strict; missing/invalid gate configuration cannot silently open', async () => {
   assert.deepEqual(await productionSecurityGate({}).status(), { schemaVersion: 1, state: 'open', generation: 0 });
@@ -77,7 +77,10 @@ test('controller role exposes only independent status and alert routes, never bu
   registerRoutes('security-controller', (name, value) => records.set(name, value));
   assert.deepEqual([...records.values()].map(v => v.route).sort(), ['security/alerts', 'service/status']);
   records.clear(); registerRoutes('budget-api', (name, value) => records.set(name, value));
-  assert.equal(records.size, 11); assert.ok(![...records.values()].some(v => v.route.startsWith('security/')));
+  assert.equal(records.size, 13);
+  assert.deepEqual([...records.values()].filter(v => v.route.startsWith('security/')).map(v => v.route), ['security/policy']);
+  assert.deepEqual([...records.values()].filter(v => v.route.startsWith('account-review/')).map(v => v.route).sort(), ['account-review/list', 'account-review/reopen']);
+  assert.ok(![...records.values()].some(v => v.route === 'account/pin'));
   assert.throws(() => registerRoutes('invalid-role', () => {}), /Invalid service role/);
 });
 

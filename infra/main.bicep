@@ -113,12 +113,17 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
       partitionKey: { paths: ['/ownerId'], kind: 'Hash', version: 2 }
       // Only rate-limit documents carry a positive per-item TTL. Accounts do not expire.
       defaultTtl: -1
-      // Cosmos requires consistent indexing when TTL is enabled. Index only
-      // the system timestamp used by expiry, keeping credentials/ciphertext out.
+      // Expiry and archive review query only these metadata fields.
+      // Credentials and encrypted financial payloads remain unindexed.
       indexingPolicy: {
         indexingMode: 'consistent'
         automatic: true
-        includedPaths: [{ path: '/_ts/?' }]
+        includedPaths: [
+          { path: '/_ts/?' }
+          { path: '/id/?' }
+          { path: '/state/?' }
+          { path: '/archive/notificationPending/?' }
+        ]
         excludedPaths: [{ path: '/*' }]
       }
     }
@@ -201,12 +206,13 @@ resource cosmosItemsRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitio
   parent: cosmos
   name: guid(cosmos.id, 'budget-point-reads-atomic-writes')
   properties: {
-    roleName: 'Budget point reads and atomic item writes'
+    roleName: 'Budget item access and archive metadata queries'
     type: 'CustomRole'
     assignableScopes: [cosmos.id]
     permissions: [{
       dataActions: [
         'Microsoft.DocumentDB/databaseAccounts/readMetadata'
+        'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/executeQuery'
         'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/read'
         'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/create'
         'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers/items/replace'

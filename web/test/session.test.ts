@@ -5,11 +5,13 @@ import type { Ledger } from '../../shared/contracts.js';
 import { ApiError, BudgetApi, BudgetSession } from '../src/api.js';
 import type { PublicConfig } from '../src/auth.js';
 import { SecurityMonitor } from '../src/security.js';
-import { decryptLedger, encode, encryptLedger } from '../src/crypto.js';
+import { decryptLedger, encode, encryptLedger, passwordKeys } from '../src/crypto.js';
 
 const config: PublicConfig = { configured: true, apiBaseUrl: 'https://budget-api.example.test' };
 const accountId = encode(new Uint8Array(32).fill(7));
 const unlockToken = encode(new Uint8Array(32).fill(9));
+const password = 'synthetic account password';
+const passwordSalt = encode(new Uint8Array(32).fill(11));
 const accessToken = accountId + '.' + encode(new Uint8Array(32).fill(3));
 interface Call { path: string; method: string; body: any; headers: Headers; signal?: AbortSignal | null }
 async function fixture(override?: (call: Call) => Response | Promise<Response> | undefined, security?: SecurityMonitor) {
@@ -22,7 +24,7 @@ async function fixture(override?: (call: Call) => Response | Promise<Response> |
     calls.push(call);
     const custom = override?.(call); if (custom) return custom;
     if (call.path === 'account/status') return Response.json({ state: 'locked', epoch, revision, accountId });
-    if (call.path === 'account/unlock' || call.path === 'account/pin') return Response.json({ epoch, unlockToken, expiresAt: new Date(Date.now() + 600_000).toISOString() });
+    if (call.path === 'account/unlock') return Response.json({ epoch, unlockToken, expiresAt: new Date(Date.now() + 600_000).toISOString() });
     if (call.path === 'account/setup') { epoch = call.body.expectedEpoch + 1; revision = 0; ledger = await decryptLedger(dataKey, accountId, epoch, revision, call.body.payload); return Response.json({ epoch, unlockToken, expiresAt: new Date(Date.now() + 600_000).toISOString() }); }
     if (call.path === 'budget' && call.method === 'GET') return Response.json({ epoch, revision, payload: await encryptLedger(dataKey, accountId, epoch, revision, ledger) });
     if (call.path === 'budget' && call.method === 'PUT') { assert.equal(call.body.epoch, epoch); assert.equal(call.body.revision, revision); ledger = await decryptLedger(dataKey, accountId, epoch, revision + 1, call.body.payload); return Response.json({ epoch, revision: ++revision }); }
@@ -30,14 +32,14 @@ async function fixture(override?: (call: Call) => Response | Promise<Response> |
     if (call.path === 'account/lock' || call.path === 'auth/logout') return new Response(null, { status: 204 });
     throw new Error('Unexpected test request: ' + call.path);
   }) as typeof fetch;
-  const api = new BudgetApi(config, { accessToken, expiresAt: Date.now() + 1_800_000, accountId, dataKey }, fetcher, security);
+  const api = new BudgetApi(config, { accessToken, expiresAt: Date.now() + 1_800_000, accountId, dataKey, passwordSalt }, fetcher, security);
   const session = new BudgetSession(api);
   return { api, session, calls, ledger, dataKey, setEpoch: (value: number) => { epoch = value; }, remoteSave: (value: Ledger) => { ledger = value; revision++; } };
 }
-async function opened(override?: Parameters<typeof fixture>[0], security?: SecurityMonitor) { const f = await fixture(override, security); await f.session.checkStatus(); await f.session.open('1234'); assert.equal(f.session.snapshot().phase, 'ready'); return f; }
+async function opened(override?: Parameters<typeof fixture>[0], security?: SecurityMonitor) { const f = await fixture(override, security); await f.session.checkStatus(); await f.session.open(password); assert.equal(f.session.snapshot().phase, 'ready'); return f; }
 function changed(ledger: Ledger, payroll = '100.00') { const copy = structuredClone(ledger); copy.months[0].periods[0].realistic.payroll = payroll; return copy; }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
-async function requestStarted(calls: Call[], method: string) { for (let i = 0; i < 100; i++) { const found = calls.find(c => c.method === method); if (found) return found; await new Promise(resolve => setTimeout(resolve, 1)); } throw new Error('Expected request did not start.'); }
+async function requestStarted(calls: Call[], method: string) { const deadline = Date.now() + 2_000; do { const found = calls.find(c => c.method === method); if (found) return found; await new Promise<void>(resolve => setImmediate(resolve)); } while (Date.now() < deadline); throw new Error('Expected request did not start.'); }
 
 test('budget reads require bearer identity and a session-bound unlock grant; first status must match the signed-in account', async () => {
   const f = await fixture();
@@ -53,10 +55,13 @@ test('budget reads require bearer identity and a session-bound unlock grant; fir
 
 test('setup and saves send authenticated ciphertext rather than financial records or encryption keys', async t => {
   const f = await fixture(); t.after(() => f.session.dispose());
-  await f.session.checkStatus(); await f.session.open('1234', true);
+  await f.session.checkStatus(); await f.session.open(password, true);
   assert.equal(f.session.snapshot().phase, 'ready');
   const setup = f.calls.find(c => c.path === 'account/setup')!;
-  assert.deepEqual(Object.keys(setup.body).sort(), ['expectedEpoch', 'payload', 'pin', 'startEmpty']);
+  assert.deepEqual(Object.keys(setup.body).sort(), ['attemptId', 'expectedEpoch', 'payload', 'proof', 'startEmpty']);
+  assert.equal(setup.body.proof, (await passwordKeys(password, passwordSalt)).proof);
+  assert.match(setup.body.attemptId, /^[0-9a-f-]{36}$/);
+  assert.ok(!JSON.stringify(setup.body).includes(password));
   assert.equal((await decryptLedger(f.dataKey, accountId, 3, 0, setup.body.payload)).schemaVersion, 1);
   f.session.edit(changed(f.session.snapshot().ledger!, '8765.43')); await f.session.flush();
   const put = f.calls.find(c => c.method === 'PUT')!;
@@ -65,22 +70,90 @@ test('setup and saves send authenticated ciphertext rather than financial record
   assert.equal((await decryptLedger(f.dataKey, accountId, 3, 1, put.body.payload)).months[0].periods[0].realistic.payroll, '8765.43');
 });
 
-test('each explicit unlock has one unique attempt identifier with no automatic retry of wrong PINs', async () => {
-  const f = await fixture(call => call.path === 'account/unlock' ? Response.json({ code: 'INCORRECT_PASSCODE' }, { status: 401 }) : undefined);
-  await f.session.checkStatus(); await f.session.open('9999'); await f.session.open('9999');
+test('each explicit unlock has one unique attempt identifier with no automatic retry of wrong passwords', async () => {
+  const f = await fixture(call => call.path === 'account/unlock' ? Response.json({ code: 'INCORRECT_PASSWORD' }, { status: 401 }) : undefined);
+  await f.session.checkStatus(); await f.session.open('x'); await f.session.open('x');
   const attempts = f.calls.filter(c => c.path === 'account/unlock');
   assert.equal(attempts.length, 2); assert.equal(new Set(attempts.map(c => c.body.attemptId)).size, 2);
-  for (const call of attempts) assert.match(call.body.attemptId, /^[0-9a-f-]{36}$/);
+  const expectedProof = (await passwordKeys('x', passwordSalt)).proof;
+  for (const call of attempts) {
+    assert.deepEqual(Object.keys(call.body).sort(), ['attemptId', 'proof']);
+    assert.equal(call.body.proof, expectedProof);
+    assert.match(call.body.attemptId, /^[0-9a-f-]{36}$/);
+  }
   assert.equal(f.session.snapshot().phase, 'locked'); f.session.dispose();
 });
 
-test('third wrong PIN clears financial memory and account key, so an erased session cannot recreate data', async () => {
+test('export reauthentication derives the supplied password again and archive discards queued financial data', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] }); t.after(() => t.mock.timers.reset());
+  let unlocks = 0;
+  const f = await opened(call => {
+    if (call.path !== 'account/unlock' || ++unlocks === 1) return;
+    return Response.json(unlocks < 4 ? { code: 'INCORRECT_PASSWORD' } : { code: 'ACCOUNT_ARCHIVED' }, { status: unlocks < 4 ? 401 : 423 });
+  });
+  f.session.edit(changed(f.session.snapshot().ledger!));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(await f.session.reauthenticate('x'), false);
+    assert.equal(f.session.snapshot().phase, 'ready');
+    assert.equal(f.session.snapshot().message, 'Incorrect password.');
+  }
+  assert.equal(await f.session.reauthenticate('x'), false);
+  assert.equal(f.session.snapshot().phase, 'archived');
+  assert.equal(f.session.snapshot().ledger, undefined);
+  assert.equal(f.session.snapshot().message, 'Account locked pending administrator review for security purposes.');
+  assert.equal(f.api.isAuthenticated(), false);
+  await f.session.flush();
+  assert.equal(f.calls.filter(c => c.method === 'PUT').length, 0);
+  const proofs = f.calls.filter(c => c.path === 'account/unlock').map(c => c.body.proof);
+  assert.equal(proofs[0], (await passwordKeys(password, passwordSalt)).proof);
+  assert.equal(proofs[1], (await passwordKeys('x', passwordSalt)).proof);
+  assert.notEqual(proofs[0], proofs[1]);
+  assert.equal(await f.session.reauthenticate(password), false);
+  assert.equal(f.calls.filter(c => c.path === 'account/unlock').length, 4);
+  f.session.dispose();
+});
+
+test('an archived status clears an open device and cannot be polled into a new session', async () => {
+  let archived = false;
+  const f = await opened(call => archived && call.path === 'account/status' ? Response.json({ state: 'archived', epoch: 2, revision: 0, accountId }) : undefined);
+  archived = true; await f.session.checkStatus();
+  assert.equal(f.session.snapshot().phase, 'archived');
+  assert.equal(f.session.snapshot().ledger, undefined);
+  assert.equal(f.api.isAuthenticated(), false);
+  const count = f.calls.length; await f.session.checkStatus();
+  assert.equal(f.calls.length, count); f.session.dispose();
+});
+
+test('locking during password derivation prevents a late proof from reaching the server', async () => {
+  const f = await fixture(); await f.session.checkStatus();
+  const opening = f.session.open(password);
+  await f.session.lock(); await opening;
+  assert.equal(f.session.snapshot().phase, 'locked');
+  assert.equal(f.session.snapshot().ledger, undefined);
+  assert.equal(f.calls.filter(c => c.path === 'account/unlock').length, 0);
+  await f.session.open(password);
+  assert.equal(f.session.snapshot().phase, 'ready');
+  assert.equal(f.calls.filter(c => c.path === 'account/unlock').length, 1);
+  f.session.dispose();
+});
+
+test('third wrong password archives the account and clears financial memory and authentication', async () => {
   let failures = 0;
-  const f = await fixture(call => call.path === 'account/unlock' ? Response.json(++failures < 3 ? { code: 'INCORRECT_PASSCODE' } : { code: 'ACCOUNT_ERASED', epoch: 3 }, { status: failures < 3 ? 401 : 410 }) : undefined);
-  await f.session.checkStatus(); await f.session.open('9999'); await f.session.open('9999'); await f.session.open('9999');
-  assert.equal(f.session.snapshot().phase, 'erased'); assert.equal(f.session.snapshot().epoch, 3); assert.equal(f.session.snapshot().ledger, undefined);
+  const f = await fixture(call => call.path === 'account/unlock' ? Response.json(++failures < 3 ? { code: 'INCORRECT_PASSWORD' } : { code: 'ACCOUNT_ARCHIVED' }, { status: failures < 3 ? 401 : 423 }) : undefined);
+  await f.session.checkStatus();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.session.open('x');
+    assert.equal(f.session.snapshot().phase, 'locked');
+    assert.equal(f.session.snapshot().message, 'Incorrect password.');
+  }
+  await f.session.open('x');
+  assert.equal(f.session.snapshot().phase, 'archived'); assert.equal(f.session.snapshot().epoch, 2); assert.equal(f.session.snapshot().ledger, undefined);
+  assert.equal(f.session.snapshot().message, 'Account locked pending administrator review for security purposes.');
+  assert.equal(f.api.isAuthenticated(), false);
   await assert.rejects(f.api.status(), (error: ApiError) => error.code === 'AUTH_REQUIRED');
-  await f.session.open('1234', true); assert.equal(f.calls.filter(c => c.path === 'account/setup').length, 0); f.session.dispose();
+  await f.session.open(password, true); await f.session.checkStatus(); await f.session.lock();
+  assert.equal(f.session.snapshot().phase, 'archived');
+  assert.equal(f.calls.filter(c => c.path === 'account/setup').length, 0); f.session.dispose();
 });
 
 test('locking immediately clears financial memory, then saves only encrypted queued edits before revoking the old grant', async t => {
@@ -94,7 +167,7 @@ test('locking immediately clears financial memory, then saves only encrypted que
   assert.equal((await decryptLedger(f.dataKey, accountId, 2, 1, put.body.payload)).months[0].periods[0].realistic.payroll, '432.10');
   assert.equal(f.calls.filter(c => c.method === 'PUT').length, 1);
   assert.ok(f.calls.indexOf(put) < f.calls.findIndex(c => c.path === 'account/lock'));
-  await f.session.open('1234'); assert.equal(f.session.snapshot().ledger?.months[0].periods[0].realistic.payroll, '432.10');
+  await f.session.open(password); assert.equal(f.session.snapshot().ledger?.months[0].periods[0].realistic.payroll, '432.10');
 });
 
 test('remote epoch changes discard unsaved memory and never restore the older budget', async t => {
@@ -108,8 +181,8 @@ test('a clean open device automatically decrypts a newer remote revision', async
   await f.session.checkStatus(); assert.equal(f.session.snapshot().revision, 1); assert.equal(f.session.snapshot().ledger?.months[0].periods[0].realistic.payroll, '250.00');
 });
 
-test('erase or revision conflict on save clears queued financial data and never retries the overwrite', async t => {
-  for (const [code, status, phase] of [['ACCOUNT_ERASED', 410, 'erased'], ['REVISION_CONFLICT', 409, 'conflict']] as const) {
+test('erase, archive or revision conflict on save clears queued financial data and never retries the overwrite', async t => {
+  for (const [code, status, phase] of [['ACCOUNT_ERASED', 410, 'erased'], ['ACCOUNT_ARCHIVED', 423, 'archived'], ['REVISION_CONFLICT', 409, 'conflict']] as const) {
     const f = await opened(call => call.method === 'PUT' ? Response.json({ code, epoch: 3 }, { status }) : undefined); t.after(() => f.session.dispose());
     f.session.edit(changed(f.session.snapshot().ledger!)); await f.session.flush(); await f.session.flush();
     assert.equal(f.session.snapshot().phase, phase); assert.equal(f.session.snapshot().ledger, undefined); assert.equal(f.calls.filter(c => c.method === 'PUT').length, 1);
@@ -124,7 +197,7 @@ test('a write still encrypting when lock begins can finish without repopulating 
   assert.equal(await locking, true); await saving;
   assert.equal(f.calls.filter(c => c.method === 'PUT').length, 1);
   assert.equal(f.session.snapshot().phase, 'locked'); assert.equal(f.session.snapshot().ledger, undefined); assert.equal(f.session.snapshot().revision, 0);
-  await f.session.open('1234'); assert.equal(f.session.snapshot().ledger?.months[0].periods[0].realistic.payroll, '654.32');
+  await f.session.open(password); assert.equal(f.session.snapshot().ledger?.months[0].periods[0].realistic.payroll, '654.32');
 });
 
 test('lock waits for an in-flight revision before saving the latest encrypted queued edit and revoking', async t => {
@@ -154,10 +227,22 @@ test('erasure during the encrypted lock flush drops account keys and never retri
   await f.session.flush(); assert.equal(f.calls.filter(c => c.method === 'PUT').length, 1);
 });
 
+test('archival during the encrypted lock flush clears authentication and preserves its exact message', async t => {
+  const f = await opened(call => call.method === 'PUT' ? Response.json({ code: 'ACCOUNT_ARCHIVED' }, { status: 423 }) : undefined); t.after(() => f.session.dispose());
+  f.session.edit(changed(f.session.snapshot().ledger!));
+  assert.equal(await f.session.lock(), false);
+  assert.equal(f.session.snapshot().phase, 'archived');
+  assert.equal(f.session.snapshot().ledger, undefined);
+  assert.equal(f.session.snapshot().message, 'Account locked pending administrator review for security purposes.');
+  assert.equal(f.api.isAuthenticated(), false);
+  await f.session.flush(); assert.equal(f.calls.filter(c => c.method === 'PUT').length, 1);
+  assert.equal(f.calls.filter(c => c.path === 'account/lock').length, 0);
+});
+
 test('an unresponsive lock flush is bounded and late acknowledgements cannot restore memory', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const response = deferred<Response>(); const f = await opened(call => call.method === 'PUT' ? response.promise : undefined); t.after(() => { t.mock.timers.reset(); f.session.dispose(); });
   f.session.edit(changed(f.session.snapshot().ledger!)); const saving = f.session.flush(); const first = await requestStarted(f.calls, 'PUT');
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const locking = f.session.lock(); t.mock.timers.tick(8_000);
   assert.equal(await locking, false); assert.equal(first.signal?.aborted, true);
   assert.equal(f.session.snapshot().phase, 'locked'); assert.equal(f.session.snapshot().ledger, undefined); assert.match(f.session.snapshot().message, /could not be confirmed/);
@@ -183,10 +268,10 @@ test('serialized encrypted saves use successive revisions and detached queued ed
 
 test('tampered ciphertext and malformed grants fail closed without exposing a ledger', async () => {
   const f = await fixture(call => call.path === 'budget' ? Response.json({ epoch: 2, revision: 0, payload: { v: 1, iv: encode(new Uint8Array(12)), data: encode(new Uint8Array(32)) } }) : undefined);
-  await f.session.checkStatus(); await f.session.open('1234'); assert.equal(f.session.snapshot().phase, 'unavailable'); assert.equal(f.session.snapshot().ledger, undefined); f.session.dispose();
+  await f.session.checkStatus(); await f.session.open(password); assert.equal(f.session.snapshot().phase, 'unavailable'); assert.equal(f.session.snapshot().ledger, undefined); f.session.dispose();
   for (const grant of [{ epoch: -1, unlockToken, expiresAt: new Date(Date.now() + 600_000).toISOString() }, { epoch: 2, unlockToken: '', expiresAt: new Date(Date.now() + 600_000).toISOString() }, { epoch: 2, unlockToken, expiresAt: 'not-a-date' }, { epoch: 2, unlockToken, expiresAt: new Date(Date.now() - 1000).toISOString() }]) {
     const invalid = await fixture(call => call.path === 'account/unlock' ? Response.json(grant) : undefined);
-    await invalid.session.checkStatus(); await invalid.session.open('1234'); assert.equal(invalid.session.snapshot().phase, 'unavailable'); assert.equal(invalid.calls.filter(c => c.path === 'budget').length, 0); invalid.session.dispose();
+    await invalid.session.checkStatus(); await invalid.session.open(password); assert.equal(invalid.session.snapshot().phase, 'unavailable'); assert.equal(invalid.calls.filter(c => c.path === 'budget').length, 0); invalid.session.dispose();
   }
 });
 
@@ -260,7 +345,7 @@ test('ordinary tab suspension preserves the bounded encrypted save without treat
   assert.equal(await f.session.lock(), true);
   assert.equal(f.session.snapshot().phase, 'locked'); assert.equal(f.session.snapshot().ledger, undefined);
   assert.equal(f.api.isAuthenticated(), true); assert.equal(f.calls.filter(c => c.method === 'PUT').length, 1);
-  await monitor.check(); await f.session.open('1234');
+  await monitor.check(); await f.session.open(password);
   assert.equal(f.session.snapshot().phase, 'ready');
   assert.equal(f.session.snapshot().ledger!.months[0].periods[0].realistic.payroll, '765.43');
   f.session.dispose();

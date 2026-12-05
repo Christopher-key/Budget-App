@@ -27,6 +27,7 @@ export function counter(value: unknown): asserts value is number {
   if (!Number.isSafeInteger(value) || Number(value) < 0) throw new ApiError(400, 'INVALID_DATA');
 }
 export function requireSession(access: AccessRecord | null, identity: Identity, now: number): AccessRecord {
+  if (access?.ownerId === identity.ownerId && access.state === 'archived') throw new ApiError(423, 'ACCOUNT_ARCHIVED');
   if (!access || access.ownerId !== identity.ownerId || access.state === 'erased' ||
       !access.credentials || !access.sessions?.some(session => constantEqual(session.hash, identity.sessionHash)
         && session.expiresAt > now && session.issuedAt <= now + 30_000

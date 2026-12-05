@@ -34,7 +34,11 @@ jobs:
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://simplebudget-q5q2a6ddopmq4.azurewebsites.net' }}
           VITE_SECURITY_STATUS_URL: ${{ vars.VITE_SECURITY_STATUS_URL || 'https://budget-security-77hl2mdzm5osq.azurewebsites.net/api/service/status' }}
+      - name: Verify compatible API before replacing the live website
+        id: policy
+        run: python3 web/scripts/check-api-policy.py web/dist/config.json
       - name: Deploy prebuilt website
+        if: steps.policy.outputs.ready == 'true'
         id: deployment
         uses: Azure/static-web-apps-deploy@1a947af9992250f3bc2e68ad0754c0b0c11566c9 # v1
         with:
@@ -45,6 +49,7 @@ jobs:
           output_location: ''
           skip_app_build: true
       - name: Website address
+        if: steps.policy.outputs.ready == 'true'
         env:
           WEBSITE_URL: ${{ steps.deployment.outputs.static_web_app_url }}
         run: |

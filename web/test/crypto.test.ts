@@ -3,7 +3,7 @@ import test from 'node:test';
 import { emptyLedger, monthSummary, newMonth, validateLedger } from '../../shared/model.js';
 import { addExpenseCategory, monthExpenseCategories, setExpenseCategoryActive } from '../../shared/categories.js';
 import { saveFixedPayment, recordFixedPayment, recordFixedPaymentExpense, setFixedPaymentBudget, undoFixedPaymentExpense } from '../../shared/fixed-payments.js';
-import { createDataKey, decode, decryptLedger, encode, encryptLedger, passwordKeys, randomSalt, unwrapDataKey, validateBlob } from '../src/crypto.js';
+import { createDataKey, decode, decryptLedger, encode, encryptLedger, passwordKeys, randomSalt, unwrapDataKey, validateBlob, validatePassword } from '../src/crypto.js';
 
 const accountId = encode(new Uint8Array(32).fill(7));
 const otherAccount = encode(new Uint8Array(32).fill(8));
@@ -106,6 +106,17 @@ test('slow password derivation is repeatable and wrapped data keys require the c
   await assert.rejects(crypto.subtle.exportKey('raw', unlocked));
   await assert.rejects(unwrapDataKey(wrong.wrappingKey, created.wrappedKey, accountId));
   await assert.rejects(unwrapDataKey(first.wrappingKey, created.wrappedKey, otherAccount));
+});
+
+test('password proof derivation accepts short nonempty attempts while account creation retains its length policy', async () => {
+  const salt = randomSalt(), valid = await passwordKeys(password, salt), short = await passwordKeys('x', salt), repeated = await passwordKeys('x', salt);
+  assert.match(short.proof, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(short.proof, repeated.proof); assert.notEqual(short.proof, valid.proof);
+  const created = await createDataKey(valid.wrappingKey, accountId);
+  await assert.rejects(unwrapDataKey(short.wrappingKey, created.wrappedKey, accountId));
+  assert.throws(() => validatePassword('x'), /12/);
+  assert.doesNotThrow(() => validatePassword(password));
+  for (const invalid of ['', 'x'.repeat(129)]) await assert.rejects(passwordKeys(invalid, salt));
 });
 
 test('fresh AES-GCM nonces hide ledger contents and authenticated context blocks replay across accounts and versions', async () => {

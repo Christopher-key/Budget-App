@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { failedPassword, requireNotArchived, successfulPassword } from './account-security.js';
 import { PASSWORD_ITERATIONS, type AuthParameters, type AuthResponse } from '../../shared/cloud.js';
 import { ApiError, type AccessRecord, type Identity, type Repository } from './types.js';
 import { base64url, cipher, constantEqual, derive, digest, keyedHash, random,
@@ -76,18 +78,29 @@ export class AuthenticationService {
   async login(input: { username?: unknown; proof?: unknown }, source = 'unavailable', securityGeneration = 0): Promise<AuthResponse> {
     const name = username(input.username); proof(input.proof); await this.rate('login', name, source);
     const ownerId = this.owner(name), original = await this.repository.read(ownerId, false);
-    // Unknown accounts perform the same memory-hard operation; no fake auth succeeds.
+    requireNotArchived(original.access);
+    // Unknown accounts perform the same memory-hard operation but never create access records.
     const saved = original.access?.credentials?.verifier;
     const candidate = await derive(this.secret(input.proof), saved?.salt ?? keyedHash(this.config.lookupKey, 'unused-verifier', name));
-    if (!saved || !constantEqual(candidate, saved.hash) || original.access?.state === 'erased') throw new ApiError(401, 'INVALID_LOGIN');
+    if (!saved || original.access?.state === 'erased') throw new ApiError(401, 'INVALID_LOGIN');
+    const correct = constantEqual(candidate, saved.hash), id = randomUUID();
+    const attempt = { id, fingerprint: keyedHash(this.config.pepper, 'login-attempt', id + '\0' + input.proof) };
     for (let retry = 0; retry < 32; retry++) {
       const snapshot = retry ? await this.repository.read(ownerId, false) : original;
       const access = snapshot.access;
+      requireNotArchived(access);
       if (!access?.credentials || access.state === 'erased' ||
           !constantEqual(saved.hash, access.credentials.verifier.hash) ||
           !constantEqual(saved.salt, access.credentials.verifier.salt)) throw new ApiError(401, 'INVALID_LOGIN');
-      const issued = this.issue(access, securityGeneration);
-      if (await this.repository.commit(ownerId, snapshot.etag, issued.access, undefined)) return issued.response;
+      if (correct) {
+        const issued = this.issue(successfulPassword(access), securityGeneration);
+        if (await this.repository.commit(ownerId, snapshot.etag, issued.access, undefined)) return issued.response;
+      } else {
+        const updated = failedPassword(access, attempt, this.config.pepper, source, this.now());
+        if (await this.repository.commit(ownerId, snapshot.etag, updated, undefined)) {
+          throw updated.state === 'archived' ? new ApiError(423, 'ACCOUNT_ARCHIVED') : new ApiError(401, 'INVALID_LOGIN');
+        }
+      }
     }
     throw new ApiError(503, 'UNAVAILABLE');
   }

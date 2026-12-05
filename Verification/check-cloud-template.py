@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Check Cosmos expiry invariants in compiled ARM JSON; no Azure access required."""
+"""Check Cosmos expiry and metadata-only indexes in ARM JSON; no Azure access required."""
 import json
 import sys
+
+METADATA_INDEXES = {'/_ts/?', '/id/?', '/state/?', '/archive/notificationPending/?'}
 
 
 def validate(template):
@@ -26,8 +28,10 @@ def validate(template):
         excluded = {entry.get('path') for entry in policy.get('excludedPaths', [])}
         if '/_ts/?' not in included:
             raise ValueError('Expiry requires the system timestamp index in this template.')
-        if included - {'/_ts/?'} or '/*' not in excluded:
+        if included - METADATA_INDEXES or excluded != {'/*'}:
             raise ValueError('Credential and encrypted payload document paths must remain unindexed.')
+        if included != METADATA_INDEXES:
+            raise ValueError('Archive review requires the exact account metadata indexes in this template.')
 
 
 def main():
@@ -39,7 +43,7 @@ def main():
         validate(template)
     except ValueError as error:
         raise SystemExit(str(error))
-    print('Cosmos template checks passed: compatible expiry, non-expiring accounts, timestamp-only indexing.')
+    print('Cosmos template checks passed: compatible expiry, non-expiring accounts, metadata-only indexing.')
 
 
 if __name__ == '__main__':

@@ -26,6 +26,7 @@ jobs:
         run: |
           python3 Verification/check-deployment-workflows.py
           python3 Verification/test-deployment-workflows.py
+          python3 Verification/test-website-policy.py
       - name: Reject known runtime and build dependency vulnerabilities
         run: |
           npm audit --prefix api --audit-level=low
@@ -33,6 +34,7 @@ jobs:
           npm audit --prefix shared --audit-level=low
       - name: Verify Azure expiry and indexing compatibility
         run: |
+          python3 Verification/test-cloud-template.py
           az bicep install
           az bicep build --file infra/main.bicep --outfile "$RUNNER_TEMP/budget-template.json"
           python3 Verification/check-cloud-template.py "$RUNNER_TEMP/budget-template.json"
@@ -47,7 +49,7 @@ jobs:
           python3 Verification/test-lockdown-control.py
           python3 Verification/test-lockdown-activation.py
           python3 Verification/test-deployment-guard.py
-      - name: App accounts, encrypted sync, and passcode policy
+      - name: App accounts, encrypted sync, and password archive policy
         run: npm ci --prefix api && npm test --prefix api
       - name: Package deployable API
         run: ./infra/package-api.sh "$RUNNER_TEMP/budget-api.zip"

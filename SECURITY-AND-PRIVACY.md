@@ -13,14 +13,14 @@ step. Dependency audit results are not a vulnerability score for the application
 
 | Information | Browser | API / Azure storage |
 | --- | --- | --- |
-| Account password | Entered for login or creation; not persisted by app code | Never uploaded or stored |
+| Account password | Entered for creation, sign-in, unlock and export confirmation; not persisted by app code | Never uploaded or stored |
 | Username | Entered for login; not persisted by app code | Used transiently; stored account lookup is a keyed pseudonymous digest |
 | Login proof | Derived for authentication; transient | Received over HTTPS; stored only as salted scrypt verifier with an independent server pepper |
 | Account session | Opaque expiring token in page memory | Only a token hash and expiry |
 | Budget encryption key | Usable nonextractable CryptoKey in page memory | Password-encrypted key envelope only |
 | Budget records / goals / export history | Decrypted while budget is open | AES-256-GCM ciphertext and random nonce only |
-| Four-digit app passcode | Entered to unlock or authorize export; not persisted by app code | Salted, slow-hashed verifier, never plaintext |
-| Security metadata | Current epoch, revision, session status | Pseudonymous owner ID, salts, epochs/revisions, bounded attempt counters, timestamps, expiring rate-limit records, deletion tombstone |
+| Security metadata | Current epoch, revision, session status | Pseudonymous owner ID, salts, epochs/revisions, bounded attempt counters, HMAC source tags, archive/review metadata, timestamps, expiring rate-limit records, deletion tombstone |
+| Optional administrator notifications | Browser permission and private push subscription | Metadata-only review inbox and bounded delivery state; no financial payload |
 
 The hosting provider also processes connection metadata such as IP addresses,
 request times, sizes, infrastructure billing, and provider-controlled diagnostics.
@@ -55,10 +55,14 @@ principals with the relevant Azure configuration permissions. They are not
 budget decryption keys. Losing or casually rotating them makes existing accounts
 unusable; migration requires a deliberate design.
 
-The four-digit passcode remains an authenticated online lock, not a substitute
-for a strong password. A password of at least 12 characters is required. Salts,
-slow hashing, and encryption reduce risk; they cannot make a weak password or
-compromised device safe.
+The updated web policy uses the same account password for sign-in, budget unlock
+and export confirmation, and removes the separate four-digit web passcode. A
+password of at least 12 characters is required when creating an account. Existing
+PIN verifiers are retired when the new password flow is used; their old failure
+counters do not count as password failures. Salts, slow hashing and encryption
+reduce risk; they cannot make a weak password or compromised device safe. The
+separate native local-only app remains unchanged. See [account archive rollout](ACCOUNT-ARCHIVE.md) for the API and admin configuration steps needed to activate
+the web change.
 
 ## Access, AI, and logs
 
@@ -69,8 +73,10 @@ and the explicitly configured API. The backend has no route for an AI service or
 administrator to retrieve decrypted budgets, and no private decryption key is
 stored by it.
 
-The Function's managed identity receives item access only on the dedicated
-Cosmos container, plus required Blob host/package access. It receives no Graph,
+The Function's managed identity receives scoped item access on the dedicated
+Cosmos container, plus required Blob host/package access. The optional account
+review integration adds metadata queries on that same container to this existing
+identity; it does not grant the admin console direct Cosmos access. It receives no Graph,
 mail, files, subscription-owner, account-key, or database-management permission.
 Account/session checks enforce user isolation; Cosmos itself does not grant
 separate RBAC roles to individual user partitions. The Function process can read
@@ -170,7 +176,7 @@ passcode plus MFA enforced outside Azure. **Duo is a candidate only if its requi
 integration is free on both the service and user sides beyond any trial.** Until
 that is verified, leave it unconnected and choose another approach if it charges.
 These are separate from
-users' four-digit app locks. Prefer 12 randomly chosen digits and provider-side
+users' account passwords. Prefer 12 randomly chosen digits and provider-side
 attempt limits; do not store the passcode or phone authenticator secret in Azure,
 GitHub, logs or source. Duo retains the second-factor enrollment. A separately
 protected primary identity service or recovery portal must verify the permanent
@@ -201,15 +207,47 @@ standing owner permissions, protect deployment accounts and retain an
 independently protected incident-recovery process. These policies and the
 lockdown mechanism are not a guarantee against every sophisticated attack.
 
-## Deletion and recovery
+## Account archiving, deletion and recovery
 
-Three consecutive wrong app-passcode entries on authenticated sessions trigger
-server-side atomic deletion of active encrypted budget data, account credentials,
-wrapped keys, and grants. Correct entries reset the shared consecutive counter.
-Replay-resistant attempt identifiers avoid counting an identical retry twice.
-Public account-password failures are throttled instead of deleting data, so a
-stranger cannot erase an account by guessing its password three times.
+After the updated API is published, three consecutive incorrect password attempts
+across account sign-in and authenticated unlock archive the account. There is no
+remaining-attempt warning. A successful password resets the shared consecutive
+counter. Replay-resistant identifiers prevent the same unlock retry being counted
+twice. Archiving preserves account credentials, the wrapped encryption key and
+encrypted budget, and revokes all account sessions and unlock grants. The user
+sees “Account locked pending administrator review for security purposes.”
 
+A separately authenticated administrator sees opaque account references, archive
+and review timestamps, the failed-attempt count, and bounded assessment signals.
+Signals such as multiple sources, rapid failures or repeat archiving support
+“Suspected attack—review needed,” “Possible user error” or “Undetermined.” They
+cannot establish whether someone forgot a password or whether an attack occurred.
+Only keyed source tags are retained by Budget; raw addresses, password proofs,
+credentials, wrapped keys and financial ciphertext are excluded from admin
+responses. The admin must select a review resolution before reopening; version
+checks reject a stale review. Reopening clears the counter and keeps prior
+sessions revoked. The user still needs the existing password. An administrator
+cannot reset it or decrypt the budget.
+
+When configured, Budget retries pending metadata-only archive/reopen events to
+the admin console every minute. A bounded private inbox keeps review history and
+push-delivery state. Browser push requires explicit permission on each device;
+iPhone/iPad push requires a supported Home Screen web app. Push requests have no
+payload, and the displayed notification contains only a generic review prompt.
+No account identifier or financial record is displayed on the lock screen.
+Notification delivery can be delayed or unavailable; archiving remains enforced
+independently. See [account archive rollout](ACCOUNT-ARCHIVE.md) and the
+[admin setup guide](https://github.com/Christopher-key/Simple-Admin-Console/blob/main/ACCOUNT-REVIEW.md).
+
+Archiving never automatically erases an account and does not close the entire
+service. It can still be abused to deny a particular account access if an attacker
+knows its username; rate limits reduce abuse but do not eliminate that tradeoff.
+Administrators need a prompt review process and should investigate repeat
+archiving. Automatic site-wide lockdown remains a separate, unconfigured
+integration pending approval and verification of its real security-alert source.
+
+A user's explicit, confirmed **Erase budget data** action remains destructive.
+It removes active account credentials, wrapped keys, encrypted budgets and grants.
 A minimal pseudonymous tombstone/epoch survives to reject stale writes. Open
 connected web sessions detect revoked accounts on their next request or status
 check and clear their records. An offline device cannot receive an immediate

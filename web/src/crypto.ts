@@ -38,8 +38,12 @@ export function normalizeUsername(value: string): string {
 export function validatePassword(value: string): void {
   if (typeof value !== 'string' || value.length < 12 || value.length > 128 || encoder.encode(value).length > 512) throw new Error('Use a password between 12 and 128 characters.');
 }
+/** Checking an existing credential must send even a short, incorrect password to the server. */
+export function validatePasswordInput(value: string): void {
+  if (typeof value !== 'string' || !value.length || value.length > 128 || encoder.encode(value).length > 512) throw new Error('Enter your account password.');
+}
 export async function passwordKeys(password: string, salt: string): Promise<{ proof: string; wrappingKey: CryptoKey }> {
-  validatePassword(password);
+  validatePasswordInput(password);
   const saltBytes = decode(salt, 32);
   if (saltBytes.length !== 32) throw new Error('Invalid account encryption settings.');
   const api = secureCrypto();

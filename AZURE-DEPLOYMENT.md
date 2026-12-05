@@ -15,7 +15,9 @@ website alone does not create its API or database.
    built by GitHub using `infra/publish-github-build.sh`.
    These resources may incur charges. Nothing creates them automatically on push.
 4. Deploy the website with its public API address as described below.
-5. Test account creation, a second browser, and deletion with invented records.
+5. Complete the [password-only account archive rollout](ACCOUNT-ARCHIVE.md), then
+   test account creation, a second browser, archiving/reopening and explicit
+   deletion with invented records.
 
 No Entra app registration, OAuth redirect URI, Microsoft sign-in setup, Graph
 permission, or user-facing Azure login is needed. The previous documentation
@@ -24,9 +26,12 @@ link was a developer setup placeholder, not a working account login.
 ## Connect the website to the API
 
 The existing SimpleBudget website workflow now defaults to the public API origin
-`https://simplebudget-q5q2a6ddopmq4.azurewebsites.net`. Pushing that workflow change
-rebuilds and deploys the connected website automatically. The API package must
-also be published before accounts and sync can work.
+`https://simplebudget-q5q2a6ddopmq4.azurewebsites.net`. A push builds and tests
+the website, but upload is held until the public API confirms password policy v2
+with password unlock and failure archiving. The existing published website stays
+in place while the API is older or unavailable. Publish the reviewed API and
+complete private admin setup first, then rerun **Azure Static Web Apps CI/CD**
+from **Actions → Run workflow**. See [the ordered rollout](ACCOUNT-ARCHIVE.md).
 
 To point a later deployment at another backend, open **GitHub →
 Christopher-key/Budget-App → Settings → Secrets and variables → Actions →
@@ -43,8 +48,10 @@ variable. The old `VITE_AZURE_CLIENT_ID`, `VITE_AZURE_AUTHORITY`, and
 `VITE_AZURE_SCOPE` variables are no longer used and can be removed.
 
 Open **Actions → Azure Static Web Apps CI/CD → Run workflow**. When the run
-succeeds, open your website using **Azure Portal → Static Web Apps → your app →
-Overview → URL**, or the workflow's **Website address** summary.
+confirms API readiness and the deployment step succeeds, open your website using
+**Azure Portal → Static Web Apps → your app → Overview → URL**, or the workflow's
+**Website address** summary. A successful run with upload held is not a website
+deployment; its summary explains that the API must be published first.
 
 The workflow preserves your existing resource-specific deployment-token secret
 and deploys only `web/dist`. The separate **Cloud application checks** workflow
@@ -64,11 +71,18 @@ to Microsoft documentation or provide a fake account.
 - Account sessions, decrypted records, and usable encryption keys stay in page
   memory. Reloading or signing out requires another account login. No persistent
   "remember me" token or financial browser cache is added.
-- The four-digit app passcode is a second gate after account authentication. It
-  does not replace the strong account password or encrypt the cloud budget key.
-- The third consecutive wrong app passcode erases active account credentials,
-  wrapped keys, encrypted budgets, and session grants without confirmation.
-  Wrong public account passwords are rate-limited; they cannot erase an account.
+- The updated web policy removes the four-digit passcode. Users re-enter their
+  account password to unlock a budget or confirm an Excel export.
+- Three consecutive incorrect password attempts across account sign-in and
+  unlock archive the account without a remaining-attempt warning. Sessions and
+  unlock grants are revoked; credentials, wrapped keys and encrypted budgets
+  are retained. The user sees “Account locked pending administrator review for
+  security purposes.” Rate limits remain in addition to this account policy.
+- A separately authenticated administrator can inspect metadata and explicitly
+  reopen the account after review. The user must sign in again with the existing
+  password. Reopening does not decrypt records or provide password recovery.
+  See [the rollout and verification steps](ACCOUNT-ARCHIVE.md); website
+  publication alone does not change the running API policy.
 - There is no email collection, password-reset mailbox, or server key recovery.
   A forgotten account password cannot recover encrypted budget data. Preserve
   your password securely outside this app if you need reliable future access.

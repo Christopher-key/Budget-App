@@ -45,9 +45,17 @@ export interface Ledger {
   animationsEnabled?: boolean;
   darkModeEnabled?: boolean;
 }
-export interface AccountStatus { state: 'new' | 'locked' | 'erased'; epoch: number; accountId: string; revision?: number }
+export interface AccountStatus { state: 'new' | 'locked' | 'archived' | 'erased'; epoch: number; accountId: string; revision?: number }
 export interface UnlockResponse { epoch: number; unlockToken: string; expiresAt: string }
 // Decrypted device state only; cloud requests use cloud.ts encrypted envelopes.
 export interface BudgetEnvelope { epoch: number; revision: number; ledger: Ledger }
-export const MAX_FAILED_PASSCODES = 3;
+export const MAX_FAILED_PASSWORDS = 3;
+export type ArchiveAssessment = 'suspected-attack' | 'possible-user-error' | 'undetermined';
+export type ArchiveSignal = 'multiple-sources' | 'repeat-archive-within-24h' | 'rapid-failures' | 'single-known-source' | 'unknown-source';
+export type ArchiveResolution = 'user-error' | 'security-reviewed';
+export interface ArchiveAccountRecord {
+  accountId: string; archiveId: string; archivedAt: string; status: 'archived' | 'reopened';
+  assessment: ArchiveAssessment; signals: ArchiveSignal[]; failedAttempts: 3; version: number;
+  reviewedAt?: string; resolution?: ArchiveResolution;
+}
 export const UNLOCK_HEADER = 'X-Budget-Unlock';

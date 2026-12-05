@@ -6,7 +6,9 @@ password; no Microsoft or Azure user account is required. Passwords stay in the
 browser, budgets are encrypted before upload, and the server retains salted,
 slow-hashed login verifiers rather than passwords.
 
-The existing Azure Static Web Apps workflow builds and deploys `web/dist`.
+The existing Azure Static Web Apps workflow builds `web/dist` and deploys it only
+after the public API confirms the matching password-only archive policy. Until
+then it retains the currently published website; see [rollout steps](ACCOUNT-ARCHIVE.md).
 The website uses a direct esbuild bundle with the existing strict dependency
 audits. Run `npm ci --prefix web`, then `npm run build --prefix web`; use
 `npm run dev --prefix web` for local development (refresh after source changes)
@@ -56,11 +58,16 @@ archiving does not erase recorded savings or prevent withdrawals from the plan.
 the evening. See [appearance settings](APPEARANCE.md) for defaults, greeting
 times, privacy, and printing.
 
-The web account's third consecutive wrong app passcode erases its active encrypted
-budget, login credentials, wrapped encryption key, and grants. Account-password
-failures are throttled rather than triggering deletion. The native app remains
-local-only in this release and is unchanged; a web login does not silently connect
-existing native records. No real financial records or credentials are included.
+The updated web policy uses the account password for sign-in, budget unlock and
+export confirmation; it removes the separate four-digit web passcode. Three
+consecutive incorrect password attempts across sign-in and unlock archive the
+account, revoke sessions and preserve its encrypted budget for administrator
+review. Reopening requires an explicit review and the user's existing password;
+it does not reset a forgotten password. [Account archive rollout](ACCOUNT-ARCHIVE.md)
+describes the separate API publication, private admin connection and notification
+setup required before this policy is live. The native app remains local-only and
+unchanged; a web login does not silently connect existing native records. No real
+financial records or credentials are included.
 
 SwiftUI source for a personal budget app. This repository contains the app source
 and supporting privacy/verification files, not a complete `.xcodeproj` or an
@@ -71,7 +78,10 @@ Use the [launch readiness checklist](LAUNCH-CHECKLIST.md) to track production
 verification, security, recovery, product testing, public documentation, and the
 separate native release gates before marketing the service.
 
-## Features
+## Native app features
+
+The following describes the separate local-only SwiftUI edition. Its optional
+four-digit screen lock is unchanged by the web account policy above.
 
 - Read-only Home with time-of-day greeting, compact savings-bucket progress,
   current-pay-period breakdowns, and cumulative savings.
@@ -119,7 +129,10 @@ edition. Use the individual source files on `main` for current fixes and feature
 The archive is excluded from website and API builds. Native cloud integration is
 paused and is not part of the published source release.
 
-## Export to Excel
+## Native export to Excel
+
+On the website, export confirmation uses the account password after the updated
+policy is deployed. The instructions below describe the local-only iPhone app.
 
 Open **Settings → Export to Excel**, choose months, enter your app passcode, and
 save the workbook through iOS. Use **On My iPhone** in Files to keep the saved copy

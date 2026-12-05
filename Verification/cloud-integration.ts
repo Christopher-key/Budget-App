@@ -5,10 +5,10 @@ import { randomBytes } from 'node:crypto';
 import { AuthenticationService } from '../api/src/auth.js';
 import { BudgetService } from '../api/src/service.js';
 import { MemoryRepository } from '../api/src/repository.js';
-import { createHandler, type Route } from '../api/src/functions.js';
-import { authenticate } from '../web/src/auth.js';
+import { createHandler, createPolicyHandler, type Route } from '../api/src/functions.js';
+import { AccountReviewService } from '../api/src/account-security.js';
+import { authenticate, AuthError } from '../web/src/auth.js';
 import { BudgetApi, BudgetSession } from '../web/src/api.js';
-import type { Ledger } from '../shared/contracts.js';
 import type { SecurityGate } from '../shared/security.js';
 import { ApiError } from '../api/src/types.js';
 import { SecurityMonitor } from '../web/src/security.js';
@@ -21,7 +21,7 @@ const config = { configured: true as const, apiBaseUrl: 'https://api.example.tes
 const routes: Record<string, Route> = {
   'auth/parameters': 'parameters', 'auth/register': 'register', 'auth/login': 'login',
   'auth/logout': 'logout', 'account/status': 'status', 'account/setup': 'setup',
-  'account/unlock': 'unlock', 'account/lock': 'lock', 'account/pin': 'pin',
+  'account/unlock': 'unlock', 'account/lock': 'lock',
   account: 'erase', budget: 'budget',
 };
 
@@ -32,6 +32,7 @@ function fixture(gate?: SecurityGate) {
   const authentication = new AuthenticationService(repository, secrets);
   const service = new BudgetService(repository, Date.now, secrets.pepper);
   const handle = createHandler(() => ({ authentication, service }), gate ? () => gate : undefined);
+  const policy = createPolicyHandler(gate ? () => gate : undefined);
   const requests: { path: string; method: string; headers: Headers; body: string }[] = [];
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input)), path = url.pathname.replace(/^\/api\//, '');
@@ -41,7 +42,9 @@ function fixture(gate?: SecurityGate) {
     const headers = new Headers(init?.headers); headers.set('origin', origin);
     const method = init?.method ?? 'GET', body = String(init?.body ?? '');
     requests.push({ path, method, headers, body });
-    const response = await handle({ method, headers, body: new Response(body).body } as never, routes[path]);
+    assert.ok(path === 'security/policy' || path in routes, 'the browser uses only declared application endpoints');
+    const request = { method, headers, body: new Response(body).body } as never;
+    const response = path === 'security/policy' ? await policy(request) : await handle(request, routes[path]);
     return new Response(response.jsonBody === undefined ? null : JSON.stringify(response.jsonBody), {
       status: response.status, headers: response.headers as HeadersInit,
     });
@@ -56,10 +59,10 @@ test('a stale device cannot discard newly encrypted payments, categories or appe
   const first = new BudgetSession(new BudgetApi(config, authA, fetcher));
   let second: BudgetSession | undefined;
   try {
-    await first.checkStatus(); await first.open('3141', true);
+    await first.checkStatus(); await first.open(password, true);
     const authB = await authenticate(config, username, password, false, fetcher);
     second = new BudgetSession(new BudgetApi(config, authB, fetcher));
-    await second.checkStatus(); await second.open('3141');
+    await second.checkStatus(); await second.open(password);
     const oldDocument = structuredClone(second.snapshot().ledger!);
     assert.equal(oldDocument.fixedPayments, undefined);
     assert.equal(oldDocument.expenseCategories, undefined);
@@ -77,7 +80,7 @@ test('a stale device cannot discard newly encrypted payments, categories or appe
     oldDocument.months[0]!.periods[0]!.realistic.extra = '12';
     second.edit(oldDocument); await second.flush();
     assert.equal(second.snapshot().phase, 'conflict');
-    await second.open('3141');
+    await second.open(password);
     assert.equal(second.snapshot().phase, 'ready');
     assert.equal(second.snapshot().ledger!.fixedPayments![0]!.id, paymentId);
     assert.equal(second.snapshot().ledger!.expenseCategories!.some(category => category.name === 'Synthetic veterinary' && category.isActive), true);
@@ -94,16 +97,16 @@ test('a stale device cannot discard newly encrypted payments, categories or appe
   } finally { first.dispose(); second?.dispose(); }
 });
 
-test('real browser crypto and API sync two devices, then third wrong PIN revokes both without a stale restore', async () => {
+test('real browser crypto and API archive two devices on the third wrong password and restore their unchanged encrypted budget after review', async () => {
   const { repository, requests, fetcher } = fixture();
   const username = 'synthetic-device-check', password = 'Example-only password 6148!';
   const authA = await authenticate(config, username, password, true, fetcher);
   const apiA = new BudgetApi(config, authA, fetcher), deviceA = new BudgetSession(apiA);
-  let deviceB: BudgetSession | undefined;
+  let deviceB: BudgetSession | undefined, recovered: BudgetSession | undefined;
   try {
     await deviceA.checkStatus();
     assert.equal(deviceA.snapshot().phase, 'new');
-    await deviceA.open('3141', true);
+    await deviceA.open(password, true);
     assert.equal(deviceA.snapshot().phase, 'ready');
     const edited = structuredClone(deviceA.snapshot().ledger!);
     edited.months[0].periods[0].realistic.payroll = '4321.09';
@@ -119,7 +122,7 @@ test('real browser crypto and API sync two devices, then third wrong PIN revokes
 
     const authB = await authenticate(config, username, password, false, fetcher);
     deviceB = new BudgetSession(new BudgetApi(config, authB, fetcher));
-    await deviceB.checkStatus(); await deviceB.open('3141');
+    await deviceB.checkStatus(); await deviceB.open(password);
     assert.equal(deviceB.snapshot().ledger!.months[0].periods[0].realistic.payroll, '4321.09');
     const secondEdit = structuredClone(deviceB.snapshot().ledger!);
     secondEdit.months[0].periods[0].realistic.extra = '67.89';
@@ -127,23 +130,46 @@ test('real browser crypto and API sync two devices, then third wrong PIN revokes
     assert.equal(deviceA.snapshot().ledger!.months[0].periods[0].realistic.extra, '67.89');
 
     const staleSave = requests.filter(r => r.path === 'budget' && r.method === 'PUT').at(-1)!;
-    for (let n = 0; n < 3; n++) assert.equal(await deviceA.reauthenticate('0000'), false);
-    assert.equal(deviceA.snapshot().phase, 'erased');
+    const beforeArchive = await repository.read(authA.accountId);
+    for (let n = 0; n < 3; n++) assert.equal(await deviceA.reauthenticate('x'), false);
+    assert.equal(deviceA.snapshot().phase, 'archived');
+    assert.equal(deviceA.snapshot().message, 'Account locked pending administrator review for security purposes.');
     assert.equal(deviceA.snapshot().ledger, undefined);
+    assert.equal(apiA.isAuthenticated(), false);
     await deviceB.checkStatus();
-    assert.equal(deviceB.snapshot().phase, 'signedOut');
+    assert.equal(deviceB.snapshot().phase, 'archived');
     assert.equal(deviceB.snapshot().ledger, undefined);
-    const erased = await repository.read(authA.accountId);
-    assert.equal(erased.access?.state, 'erased');
-    assert.equal(erased.access?.credentials, undefined);
-    assert.equal(erased.access?.sessions, undefined);
-    assert.equal(erased.ledger, null);
+    const archived = await repository.read(authA.accountId);
+    assert.equal(archived.access?.state, 'archived');
+    assert.deepEqual(archived.access?.credentials, beforeArchive.access?.credentials);
+    assert.deepEqual(archived.access?.sessions, []);
+    assert.deepEqual(archived.access?.grants, []);
+    assert.deepEqual(archived.ledger, beforeArchive.ledger);
     const late = await fetcher(config.apiBaseUrl + '/api/budget', {
       method: 'PUT', headers: staleSave.headers, body: staleSave.body, credentials: 'omit', cache: 'no-store',
     });
-    assert.equal(late.status, 401);
-    assert.equal((await repository.read(authA.accountId)).ledger, null);
-  } finally { deviceA.dispose(); deviceB?.dispose(); }
+    assert.equal(late.status, 423);
+    assert.deepEqual(await late.json(), { code: 'ACCOUNT_ARCHIVED' });
+    assert.deepEqual((await repository.read(authA.accountId)).ledger, beforeArchive.ledger);
+    await assert.rejects(authenticate(config, username, password, false, fetcher), (error: AuthError) => error.code === 'ACCOUNT_ARCHIVED');
+
+    const review = new AccountReviewService(repository);
+    const [record] = await review.list();
+    await review.reopen({ accountId: record.accountId, archiveId: record.archiveId, expectedVersion: record.version, resolution: 'user-error' });
+    const stale = await fetcher(config.apiBaseUrl + '/api/account/status', {
+      headers: { Authorization: 'Bearer ' + authB.accessToken }, credentials: 'omit', cache: 'no-store',
+    });
+    assert.equal(stale.status, 401, 'reopening never restores a revoked device session');
+    const fresh = await authenticate(config, username, password, false, fetcher);
+    recovered = new BudgetSession(new BudgetApi(config, fresh, fetcher));
+    await recovered.checkStatus(); await recovered.open(password);
+    assert.equal(recovered.snapshot().phase, 'ready');
+    assert.equal(recovered.snapshot().ledger!.months[0].periods[0].realistic.payroll, '4321.09');
+    assert.equal(recovered.snapshot().ledger!.months[0].periods[0].realistic.extra, '67.89');
+    assert.deepEqual((await repository.read(authA.accountId)).ledger, beforeArchive.ledger);
+    assert.equal(requests.some(r => r.body.includes(password)), false);
+    assert.equal(requests.some(r => r.body.includes('"pin"')), false);
+  } finally { deviceA.dispose(); deviceB?.dispose(); recovered?.dispose(); }
 });
 
 test('site lockdown clears two web sessions without deleting encrypted budgets and recovery rejects their old credentials', async () => {
@@ -164,13 +190,13 @@ test('site lockdown clears two web sessions without deleting encrypted budgets a
   const deviceA = new BudgetSession(new BudgetApi(config, authA, fetcher, securityA));
   let deviceB: BudgetSession | undefined, recovered: BudgetSession | undefined;
   try {
-    await deviceA.checkStatus(); await deviceA.open('3141', true);
+    await deviceA.checkStatus(); await deviceA.open(password, true);
     const edited = structuredClone(deviceA.snapshot().ledger!);
     edited.months[0].periods[0].realistic.payroll = '1234.56';
     deviceA.edit(edited); await deviceA.flush();
     const authB = await authenticate(config, username, password, false, fetcher, securityB);
     deviceB = new BudgetSession(new BudgetApi(config, authB, fetcher, securityB));
-    await deviceB.checkStatus(); await deviceB.open('3141');
+    await deviceB.checkStatus(); await deviceB.open(password);
     const before = await repository.read(authA.accountId);
 
     locked = true; generation = 2;
@@ -182,7 +208,7 @@ test('site lockdown clears two web sessions without deleting encrypted budgets a
     }
     const during = await repository.read(authA.accountId);
     assert.deepEqual(during.ledger, before.ledger, 'global incident control does not erase financial records');
-    assert.ok(during.access?.credentials, 'global control is separate from three-wrong-PIN account erasure');
+    assert.ok(during.access?.credentials, 'global control is separate from account password archival');
 
     locked = false; generation = 3;
     const stale = await fetcher(config.apiBaseUrl + '/api/account/status', {
@@ -191,30 +217,32 @@ test('site lockdown clears two web sessions without deleting encrypted budgets a
     assert.equal(stale.status, 401);
     const fresh = await authenticate(config, username, password, false, fetcher);
     recovered = new BudgetSession(new BudgetApi(config, fresh, fetcher));
-    await recovered.checkStatus(); await recovered.open('3141');
+    await recovered.checkStatus(); await recovered.open(password);
     assert.equal(recovered.snapshot().phase, 'ready');
     assert.equal(recovered.snapshot().ledger!.months[0].periods[0].realistic.payroll, '1234.56');
     assert.deepEqual((await repository.read(authA.accountId)).ledger, before.ledger);
   } finally { deviceA.dispose(); deviceB?.dispose(); recovered?.dispose(); }
 });
 
-test('three wrong public account passwords leave the encrypted budget and PIN failure counter intact', async () => {
+test('three wrong public account passwords archive the account and preserve its encrypted budget', async () => {
   const { repository, fetcher } = fixture();
   const username = 'synthetic-password-check', password = 'Example-only password 4937!';
   const auth = await authenticate(config, username, password, true, fetcher);
   const device = new BudgetSession(new BudgetApi(config, auth, fetcher));
   try {
-    await device.checkStatus(); await device.open('2718', true);
+    await device.checkStatus(); await device.open(password, true);
     const before = await repository.read(auth.accountId);
     for (let n = 0; n < 3; n++) {
-      await assert.rejects(authenticate(config, username, 'An incorrect example password!', false, fetcher));
+      await assert.rejects(authenticate(config, username, 'An incorrect example password!', false, fetcher),
+        (error: AuthError) => error.code === (n === 2 ? 'ACCOUNT_ARCHIVED' : 'INVALID_LOGIN'));
     }
     const after = await repository.read(auth.accountId);
-    assert.equal(after.access?.state, 'locked');
-    assert.equal(after.access?.failures, 0);
+    assert.equal(after.access?.state, 'archived');
+    assert.equal(after.access?.failures, 3);
+    assert.deepEqual(after.access?.credentials, before.access?.credentials);
     assert.deepEqual(after.ledger, before.ledger);
     await device.checkStatus();
-    assert.equal(device.snapshot().phase, 'ready');
-    assert.ok(device.snapshot().ledger as Ledger);
+    assert.equal(device.snapshot().phase, 'archived');
+    assert.equal(device.snapshot().ledger, undefined);
   } finally { device.dispose(); }
 });

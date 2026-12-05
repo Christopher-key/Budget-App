@@ -4,8 +4,9 @@ import { UNLOCK_HEADER } from '../../shared/contracts.js';
 import { emptyLedger, validateLedger, monthId } from '../../shared/model.js';
 import { planningMonth } from '../../shared/forecast.js';
 import type { AuthSession, PublicConfig } from './auth.js';
+import { ACCOUNT_ARCHIVED_MESSAGE } from './auth.js';
 import { isServiceFailure, SecurityMonitor, ServiceSecurityError } from './security.js';
-import { decryptLedger, encryptLedger } from './crypto.js';
+import { decryptLedger, encryptLedger, passwordKeys } from './crypto.js';
 
 export class ApiError extends Error {
   constructor(public code: string, public status: number, public epoch?: number) { super(code); }
@@ -24,10 +25,13 @@ export class BudgetApi {
   private emergencyGeneration = 0;
   private pending = new Map<AbortController, { write: boolean; retained: boolean }>();
   private auth: AuthSession | undefined;
+  private archived = false;
   constructor(private config: PublicConfig, auth: AuthSession, private fetcher: typeof fetch = fetch.bind(globalThis), public readonly security?: SecurityMonitor) { this.auth = auth; }
   emergencyDiscard() { this.emergencyGeneration++; this.forgetAuthentication(); }
   setGrant(value: string) { this.grant = value; }
   isAuthenticated() { return !!this.auth?.accessToken && Date.now() < this.auth.expiresAt; }
+  isArchived() { return this.archived; }
+  private archive() { this.archived = true; this.forgetAuthentication(); }
   clear(preserveWrites = false) {
     this.grant = ''; this.generation++;
     for (const [controller, request] of this.pending) {
@@ -74,6 +78,7 @@ export class BudgetApi {
       if (generation !== this.generation && !request.retained) throw new ApiError('LOCKED', 423);
       if (!response.ok) {
         this.security?.reportFailure(value?.code);
+        if (value?.code === 'ACCOUNT_ARCHIVED') this.archive();
         throw new ApiError(typeof value?.code === 'string' ? value.code : 'UNAVAILABLE', response.status, validCounter(value?.epoch) ? value.epoch : undefined);
       }
       operation?.assertOpen();
@@ -88,15 +93,27 @@ export class BudgetApi {
     const accountId = this.authenticated().accountId;
     const value = await this.request<AccountStatus>('account/status');
     if (!value || value.accountId !== accountId) throw new ApiError('UNAVAILABLE', 503);
+    if (value.state === 'archived') this.archive();
     return value;
   }
-  async setup(pin: string, expectedEpoch: number) {
+  private async passwordProof(password: string): Promise<string> {
     const auth = this.authenticated(), generation = this.generation;
+    const { proof } = await passwordKeys(password, auth.passwordSalt);
+    if (generation !== this.generation) throw new ApiError('LOCKED', 423);
+    this.authenticated();
+    return proof;
+  }
+  async setup(password: string, expectedEpoch: number) {
+    const auth = this.authenticated(), generation = this.generation;
+    const proof = await this.passwordProof(password);
     const payload = await encryptLedger(auth.dataKey, auth.accountId, expectedEpoch + 1, 0, emptyLedger());
     if (generation !== this.generation) throw new ApiError('LOCKED', 423);
-    return this.request<UnlockResponse>('account/setup', 'POST', { pin, expectedEpoch, startEmpty: true, payload });
+    return this.request<UnlockResponse>('account/setup', 'POST', { proof, attemptId: crypto.randomUUID(), expectedEpoch, startEmpty: true, payload });
   }
-  unlock(pin: string) { return this.request<UnlockResponse>('account/unlock', 'POST', { pin, attemptId: crypto.randomUUID() }); }
+  async unlock(password: string) {
+    const proof = await this.passwordProof(password);
+    return this.request<UnlockResponse>('account/unlock', 'POST', { proof, attemptId: crypto.randomUUID() });
+  }
   async budget(): Promise<BudgetEnvelope> {
     const auth = this.authenticated(), generation = this.generation;
     const value = await this.request<EncryptedBudgetEnvelope>('budget', 'GET', undefined, true);
@@ -115,7 +132,6 @@ export class BudgetApi {
     return this.request<{ epoch: number; revision: number }>('budget', 'PUT',
       encrypted.then(payload => ({ epoch, revision, payload })), true);
   }
-  changePin(newPin: string) { return this.request<UnlockResponse>('account/pin', 'POST', { newPin }, true); }
   erase(epoch: number) { return this.request<{ epoch: number }>('account', 'DELETE', { epoch }, true); }
   async revoke() {
     if (!this.grant || !this.isAuthenticated() || !this.auth) return;
@@ -132,6 +148,7 @@ export class BudgetApi {
     const emergencyGeneration = this.emergencyGeneration;
     const operation = this.security?.operation(true);
     const ensureSafe = () => {
+      if (this.archived) throw new ApiError('ACCOUNT_ARCHIVED', 423);
       if (emergencyGeneration !== this.emergencyGeneration) throw new ApiError('SERVICE_LOCKED', 503);
       operation?.assertOpen();
     };
@@ -177,7 +194,7 @@ export class BudgetApi {
             try {
               const failure = await Promise.race([response.json(), expired]);
               if (isServiceFailure(failure?.code)) { this.security?.reportFailure(failure.code); code = failure.code; }
-              else if (['AUTH_REQUIRED', 'ACCOUNT_ERASED', 'STALE_EPOCH', 'REVISION_CONFLICT'].includes(failure?.code)) code = failure.code;
+              else if (['AUTH_REQUIRED', 'ACCOUNT_ERASED', 'ACCOUNT_ARCHIVED', 'STALE_EPOCH', 'REVISION_CONFLICT'].includes(failure?.code)) code = failure.code;
             } catch { /* HTTP authentication/deletion failures still clear account keys. */ }
             throw new ApiError(code, response.status);
           }
@@ -187,7 +204,8 @@ export class BudgetApi {
         }
       } catch (error) {
         saved = false;
-        if (error instanceof ApiError && ['AUTH_REQUIRED', 'ACCOUNT_ERASED', 'STALE_EPOCH'].includes(error.code)) this.forgetAuthentication();
+        if (error instanceof ApiError && error.code === 'ACCOUNT_ARCHIVED') this.archive();
+        else if (error instanceof ApiError && ['AUTH_REQUIRED', 'ACCOUNT_ERASED', 'STALE_EPOCH'].includes(error.code)) this.forgetAuthentication();
       }
       finally {
         clearTimeout(timeout); controller.signal.removeEventListener('abort', expire);
@@ -212,7 +230,7 @@ export class BudgetApi {
   }
 }
 
-export type SessionPhase = 'checking' | 'new' | 'locked' | 'ready' | 'erased' | 'conflict' | 'unavailable' | 'signedOut';
+export type SessionPhase = 'checking' | 'new' | 'locked' | 'ready' | 'erased' | 'archived' | 'conflict' | 'unavailable' | 'signedOut';
 export interface SessionState { accountId?: string; phase: SessionPhase; epoch: number; revision: number; ledger?: Ledger; saving: boolean; message: string }
 const initial: SessionState = { phase: 'checking', epoch: 0, revision: 0, saving: false, message: '' };
 export class BudgetSession {
@@ -254,25 +272,29 @@ export class BudgetSession {
   private failure(error: unknown) {
     const code = error instanceof ApiError || error instanceof ServiceSecurityError ? error.code : 'UNAVAILABLE';
     if (isServiceFailure(code)) { this.api.security?.reportFailure(code); this.emergencyDiscard(); return; }
-    if (code === 'ACCOUNT_ERASED' || code === 'STALE_EPOCH') {
+    if (code === 'ACCOUNT_ARCHIVED') {
+      this.api.forgetAuthentication(); this.clear('archived', ACCOUNT_ARCHIVED_MESSAGE);
+    } else if (code === 'ACCOUNT_ERASED' || code === 'STALE_EPOCH') {
       this.api.forgetAuthentication(); this.clear('erased', 'Your account and budget have been erased. Create an account to start again.', error instanceof ApiError ? error.epoch : undefined);
     } else if (code === 'AUTH_REQUIRED') {
       this.api.forgetAuthentication(); this.clear('signedOut', 'Please sign in again.');
-    } else if (code === 'INCORRECT_PASSCODE') {
-      this.publish({ message: 'Incorrect passcode.' });
+    } else if (code === 'INCORRECT_PASSWORD' || code === 'INVALID_CREDENTIALS') {
+      this.publish({ message: 'Incorrect password.' });
     } else if (code === 'REVISION_CONFLICT') {
       this.clear('conflict', 'Another device saved a newer budget. Unlock to reload its latest version.');
     } else if (code === 'LOCKED') this.clear('locked', 'Unlock to continue.');
     else this.clear('unavailable', 'The secure connection is unavailable. Reconnect and unlock to continue.');
   }
   async checkStatus() {
+    if (this.state.phase === 'archived') return;
     const version = this.version;
     try {
       const status = await this.api.status();
       if (version !== this.version) return;
-      if (!status || typeof status.accountId !== 'string' || !status.accountId || !validCounter(status.epoch) || !['new', 'locked', 'erased'].includes(status.state)) throw new ApiError('UNAVAILABLE', 503);
+      if (!status || typeof status.accountId !== 'string' || !status.accountId || !validCounter(status.epoch) || !['new', 'locked', 'erased', 'archived'].includes(status.state)) throw new ApiError('UNAVAILABLE', 503);
       if (this.state.accountId && this.state.accountId !== status.accountId) { this.clear('locked', 'Sign in again to load this account.'); return; }
       this.publish({ accountId: status.accountId });
+      if (status.state === 'archived') { this.failure(new ApiError('ACCOUNT_ARCHIVED', 423)); return; }
       if (status.state === 'erased') { this.api.forgetAuthentication(); this.clear('erased', 'Your account and budget have been erased.', status.epoch); return; }
       if (this.state.phase === 'ready' && (status.epoch !== this.state.epoch || status.state !== 'locked')) {
         this.clear('locked', 'This account changed. Unlock to load its current budget.', status.epoch); return;
@@ -290,11 +312,12 @@ export class BudgetSession {
       if (this.state.phase !== 'ready') this.publish({ phase: status.state === 'new' ? 'new' : 'locked', epoch: status.epoch, message: '' });
     } catch (error) { if (version === this.version) this.failure(error); }
   }
-  async open(pin: string, create = false) {
+  async open(password: string, create = false) {
+    if (this.state.phase === 'archived') return;
     if (this.locking) await this.locking;
     const version = this.version;
     try {
-      const grant = validateGrant(create ? await this.api.setup(pin, this.state.epoch) : await this.api.unlock(pin));
+      const grant = validateGrant(create ? await this.api.setup(password, this.state.epoch) : await this.api.unlock(password));
       if (version !== this.version) return;
       this.api.setGrant(grant.unlockToken);
       const budget = await this.api.budget();
@@ -342,22 +365,11 @@ export class BudgetSession {
     } catch (error) { if (version === this.version) this.failure(error); }
     finally { if (version === this.version) this.saving = false; }
   }
-  async reauthenticate(pin: string): Promise<boolean> {
+  async reauthenticate(password: string): Promise<boolean> {
+    if (this.state.phase !== 'ready') return false;
     const version = this.version;
     try {
-      const grant = validateGrant(await this.api.unlock(pin));
-      if (version !== this.version) return false;
-      if (grant.epoch !== this.state.epoch) throw new ApiError('STALE_EPOCH', 410);
-      this.api.setGrant(grant.unlockToken); clearTimeout(this.lease);
-      this.lease = setTimeout(() => this.lock(), Math.max(0, Date.parse(grant.expiresAt) - Date.now()));
-      return true;
-    } catch (error) { if (version === this.version) this.failure(error); return false; }
-  }
-  async setPin(current: string, next: string): Promise<boolean> {
-    if (!await this.reauthenticate(current)) return false;
-    const version = this.version;
-    try {
-      const grant = validateGrant(await this.api.changePin(next));
+      const grant = validateGrant(await this.api.unlock(password));
       if (version !== this.version) return false;
       if (grant.epoch !== this.state.epoch) throw new ApiError('STALE_EPOCH', 410);
       this.api.setGrant(grant.unlockToken); clearTimeout(this.lease);
@@ -371,7 +383,7 @@ export class BudgetSession {
     catch (error) { if (version === this.version) this.failure(error); }
   }
   lock = () => {
-    if (this.discarded) return Promise.resolve(false);
+    if (this.discarded || this.state.phase === 'archived') return Promise.resolve(false);
     if (this.locking && this.state.phase !== 'ready') return this.locking;
     const saving = this.api.finishBeforeLock(this.state.epoch, this.state.revision, this.queue, this.activeSave);
     this.clear('locked', '', this.state.epoch, true);
@@ -379,6 +391,7 @@ export class BudgetSession {
     this.locking = saving;
     void saving.then(saved => {
       if (this.locking === saving) this.locking = undefined;
+      if (!saved && version === this.version && this.api.isArchived()) { this.failure(new ApiError('ACCOUNT_ARCHIVED', 423)); return; }
       if (!saved && version === this.version) this.publish(this.api.isAuthenticated()
         ? { message: 'Your last edit could not be confirmed. Unlock to reload the saved budget.' }
         : { phase: 'signedOut', message: 'Your account session has ended. Sign in again.' });

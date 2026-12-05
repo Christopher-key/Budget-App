@@ -7,6 +7,8 @@ import { alertConfig, alertVerifier, verifiedAlert, type AlertConfig } from './a
 import { AuthenticationService, authenticationConfig } from './auth.js';
 import { productionRepository } from './repository.js';
 import { BudgetService } from './service.js';
+import { AccountReviewService } from './account-security.js';
+import { createAccountReviewHandler, deliverArchiveNotifications } from './archive-transport.js';
 import { ApiError, type Repository } from './types.js';
 
 const MAX_BODY = 1_600_000;
@@ -27,6 +29,10 @@ function services() {
   service ??= new BudgetService(repository);
   authentication ??= new AuthenticationService(repository, authenticationConfig());
   return { service, authentication };
+}
+function reviewService() {
+  repository ??= productionRepository();
+  return new AccountReviewService(repository);
 }
 function requireOrigin(request: HttpRequest) {
   const origin = request.headers.get('origin'), configured = process.env.APP_ORIGIN;
@@ -105,10 +111,10 @@ export function createHandler(resolve: () => { authentication: AuthenticationSer
       switch (route) {
       case 'logout': await body(request, [], 1024); await authentication.logout(identity); value = { signedOut: true }; break;
       case 'status': value = await service.status(identity); break;
-      case 'setup': value = await service.setup(identity, await body(request, ['pin', 'expectedEpoch', 'startEmpty', 'payload'])); break;
-      case 'unlock': value = await service.unlock(identity, await body(request, ['pin', 'attemptId'], 1024)); break;
+      case 'setup': value = await service.setup(identity, await body(request, ['proof', 'attemptId', 'expectedEpoch', 'startEmpty', 'payload']), source(request)); break;
+      case 'unlock': value = await service.unlock(identity, await body(request, ['proof', 'attemptId'], 1024), source(request)); break;
       case 'lock': await body(request, [], 1024); await service.lock(identity, token); value = { locked: true }; break;
-      case 'pin': value = await service.changePin(identity, token, await body(request, ['newPin'], 1024)); break;
+      case 'pin': throw new ApiError(404, 'NOT_FOUND');
       case 'erase': value = await service.erase(identity, token, (await body(request, ['epoch'], 1024)).epoch); break;
       case 'budget': value = request.method === 'GET' ? await service.budget(identity, token)
         : await service.save(identity, token, await body(request, ['epoch', 'revision', 'payload'])); break;
@@ -124,6 +130,18 @@ export function createHandler(resolve: () => { authentication: AuthenticationSer
       jsonBody: { code: safe.code, ...(safe.epoch !== undefined ? { epoch: safe.epoch } : {}) } };
   }
 }
+}
+export function createPolicyHandler(resolveGate: () => SecurityGate = budgetGate) {
+  return async (request: HttpRequest): Promise<HttpResponseInit> => {
+    try {
+      requireOrigin(request);
+      await resolveGate().check();
+      return { status: 200, headers, jsonBody: { policyVersion: 2, passwordUnlock: true, archiveOnFailures: true } };
+    } catch (error) {
+      const safe = error instanceof ApiError ? error : new ApiError(503, 'UNAVAILABLE');
+      return { status: safe.status, headers, jsonBody: { code: safe.code } };
+    }
+  };
 }
 export interface ControllerServices {
   gate: SecurityGate;
@@ -183,15 +201,25 @@ export function registerRoutes(role = process.env.SERVICE_ROLE, http = app.http.
   ['accountSetup', 'account/setup', ['POST'], 'setup'],
   ['accountUnlock', 'account/unlock', ['POST'], 'unlock'],
   ['accountLock', 'account/lock', ['POST'], 'lock'],
-  ['accountPin', 'account/pin', ['POST'], 'pin'],
   ['accountErase', 'account', ['DELETE'], 'erase'],
   ['budgetData', 'budget', ['GET', 'PUT'], 'budget'],
 ] as const) {
   http(name, { route, methods: [...methods], authLevel: 'anonymous', handler: request => handle(request, operation) });
 }
-
+ const policy = createPolicyHandler(), review = createAccountReviewHandler(reviewService, budgetGate);
+ http('securityPolicy', { route: 'security/policy', methods: ['GET'], authLevel: 'anonymous', handler: policy });
+ http('accountReviewList', { route: 'account-review/list', methods: ['POST'], authLevel: 'anonymous', handler: request => review(request, 'list') });
+ http('accountReviewReopen', { route: 'account-review/reopen', methods: ['POST'], authLevel: 'anonymous', handler: request => review(request, 'reopen') });
 }
 // Let the bounded reader stop uploads before the worker buffers a whole body.
 // Requires the supported Azure Functions v4 host (4.28 or later).
 app.setup({ enableHttpStream: true });
 registerRoutes();
+if (process.env.SERVICE_ROLE === undefined || process.env.SERVICE_ROLE === 'budget-api') {
+  app.timer('accountArchiveNotifications', { schedule: '0 * * * * *', runOnStartup: false,
+    handler: async () => {
+      // The pre-configuration deployment must not query account metadata.
+      if (!process.env.ARCHIVE_EVENTS_KEY || !process.env.ADMIN_ARCHIVE_EVENTS_URL) return;
+      await deliverArchiveNotifications(reviewService());
+    } });
+}

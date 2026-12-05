@@ -30,22 +30,31 @@ test('normalised app username signs into the same account from a second device',
   assert.equal((await auth.authenticate(headers(second.token))).ownerId, identity.ownerId);
 });
 
-test('three public account-password failures never erase budget, keys or app-passcode count', async () => {
-  const { repository, auth, identity } = await fixture();
+test('three public password failures archive the existing account without deleting its encrypted ledger or credentials', async () => {
+  const { repository, auth, identity, credentials } = await fixture();
   const before = await repository.read(identity.ownerId);
-  for (let i = 0; i < 3; i++) await assert.rejects(auth.login({ username: 'synthetic-owner', proof: proof() }), errorIs(401, 'INVALID_LOGIN'));
+  for (let i = 0; i < 2; i++) await assert.rejects(auth.login({ username: credentials.username, proof: proof() }), errorIs(401, 'INVALID_LOGIN'));
+  await assert.rejects(auth.login({ username: credentials.username, proof: proof() }), errorIs(423, 'ACCOUNT_ARCHIVED'));
   const after = await repository.read(identity.ownerId);
-  assert.deepEqual(after, before);
-  assert.equal(after.access.failures, 0);
+  assert.equal(after.access.state, 'archived');
+  assert.equal(after.access.failures, 3);
+  assert.deepEqual(after.access.credentials, before.access.credentials);
+  assert.deepEqual(after.ledger, before.ledger);
+  assert.equal(after.access.epoch, before.access.epoch);
+  assert.equal(after.access.revision, before.access.revision);
+  await assert.rejects(auth.login(credentials), errorIs(423, 'ACCOUNT_ARCHIVED'));
 });
 
 test('unknown usernames have plausible deterministic parameters and cannot authenticate', async () => {
-  const auth = new AuthenticationService(new MemoryRepository(), config, () => now);
+  const repository = new MemoryRepository();
+  const auth = new AuthenticationService(repository, config, () => now);
   const a = await auth.parameters({ username: 'unknown-account' });
   assert.deepEqual(await auth.parameters({ username: 'UNKNOWN-ACCOUNT' }), a);
   assert.match(a.salt, /^[A-Za-z0-9_-]{43}$/);
   assert.match(a.accountId, /^[A-Za-z0-9_-]{43}$/);
-  await assert.rejects(auth.login({ username: 'unknown-account', proof: proof() }), errorIs(401, 'INVALID_LOGIN'));
+  for (let attempt = 0; attempt < 3; attempt++) await assert.rejects(auth.login({ username: 'unknown-account', proof: proof() }), errorIs(401, 'INVALID_LOGIN'));
+  assert.equal((await repository.read(a.accountId)).access, null);
+  assert.deepEqual(await repository.listArchives(), []);
 });
 
 test('opaque session tokens expire, reject tampering and revoke independently', async () => {

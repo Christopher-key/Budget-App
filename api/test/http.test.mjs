@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { app, HttpRequest } from '@azure/functions';
 import { ApiError } from '../dist/api/src/types.js';
-import { fixture, pin, encrypted, unlockInput } from './helpers.mjs';
+import { AccountReviewService } from '../dist/api/src/account-security.js';
+import { fixture, encrypted, unlockInput } from './helpers.mjs';
 
 // Capture the deployed route boundaries without starting a host or database.
 const handlers = new Map();
@@ -34,10 +36,11 @@ test('the bounded parser accepts the actual Azure HTTP request stream', async ()
 });
 
 test('all deployed account and financial routes reject missing identity before reading a body or opening database clients', async () => {
-  assert.equal(handlers.size, 11);
+  assert.equal(handlers.size, 13);
+  assert.ok(![...handlers.values()].some(value => value.route === 'account/pin'));
   const publicNames = ['authParameters', 'authRegister', 'authLogin'];
-  for (const [name, { handler }] of handlers) {
-    if (publicNames.includes(name)) continue;
+  for (const [name, { handler, route }] of handlers) {
+    if (publicNames.includes(name) || route === 'security/policy' || route.startsWith('account-review/')) continue;
     for (const authorization of ['', 'Bearer malformed.token']) {
       let reads = 0;
       const input = request({}, { headers: { authorization, 'x-ms-client-principal-id': 'untrusted-owner' } });
@@ -149,11 +152,36 @@ test('unexpected failures expose no SDK details, request fields, or credentials'
   assert.equal((await limited(request({ username: 'synthetic' }), 'parameters')).headers['Retry-After'], '60');
 });
 
-test('HTTP flow keeps financial payloads encrypted and invalidates all device sessions on third wrong app passcode', async () => {
+test('setup and unlock accept only password proofs, with distinct attempt IDs and a trusted source', async () => {
+  const calls = [], identity = { ownerId: 'synthetic-owner' };
+  const handle = createHandler(() => ({
+    authentication: { async authenticate() { return identity; } },
+    service: {
+      async setup(...args) { calls.push(['setup', ...args]); return {}; },
+      async unlock(...args) { calls.push(['unlock', ...args]); return {}; },
+    },
+  }));
+  const f = { session: { token: 'a'.repeat(43) + '.' + 'b'.repeat(43) } };
+  const proof = 'c'.repeat(43), payload = encrypted();
+  const setup = { proof, attemptId: randomUUID(), expectedEpoch: 1, startEmpty: true, payload };
+  const unlock = { proof, attemptId: randomUUID() };
+  for (const [route, value] of [['setup', setup], ['unlock', unlock]]) {
+    assert.equal((await handle(authenticated(f, value, { headers: { 'x-forwarded-for': 'untrusted, 192.0.2.4:1234' } }), route)).status, 200);
+  }
+  assert.deepEqual(calls, [['setup', identity, setup, '192.0.2.4'], ['unlock', identity, unlock, '192.0.2.4']]);
+  for (const [route, value] of [['setup', { ...setup, pin: '1234' }], ['unlock', { pin: '1234', attemptId: randomUUID() }]]) {
+    const response = await handle(authenticated(f, value), route);
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.jsonBody, { code: 'INVALID_DATA' });
+  }
+  assert.equal(calls.length, 2);
+});
+
+test('third wrong HTTP password archives credentials and ciphertext until operator review and a fresh password login', async () => {
   const f = await fixture(undefined, { setup: false });
   const handle = createHandler(() => ({ authentication: f.auth, service: f.service }));
   const payload = encrypted('Synthetic private income 2468.10');
-  const setup = await handle(authenticated(f, { pin, expectedEpoch: 1, startEmpty: true, payload }), 'setup');
+  const setup = await handle(authenticated(f, { proof: f.credentials.proof, attemptId: randomUUID(), expectedEpoch: 1, startEmpty: true, payload }), 'setup');
   assert.equal(setup.status, 200);
   const unlocked = { 'x-budget-unlock': setup.jsonBody.unlockToken };
   const first = await handle(authenticated(f, {}, { method: 'GET', headers: unlocked }), 'budget');
@@ -162,11 +190,37 @@ test('HTTP flow keeps financial payloads encrypted and invalidates all device se
   assert.ok(!JSON.stringify(first).includes('2468.10'));
   const invalidPlaintext = await handle(authenticated(f, { epoch: setup.jsonBody.epoch, revision: 0, ledger: { payroll: '2468.10' } }, { method: 'PUT', headers: unlocked }), 'budget');
   assert.equal(invalidPlaintext.status, 400);
+  const before = await f.repository.read(f.identity.ownerId);
   for (let i = 0; i < 3; i++) {
     const wrong = await handle(authenticated(f, unlockInput()), 'unlock');
-    assert.equal(wrong.status, i === 2 ? 410 : 401);
-    assert.equal(wrong.jsonBody.code, i === 2 ? 'ACCOUNT_ERASED' : 'INCORRECT_PASSCODE');
+    assert.equal(wrong.status, i === 2 ? 423 : 401);
+    assert.equal(wrong.jsonBody.code, i === 2 ? 'ACCOUNT_ARCHIVED' : 'INCORRECT_PASSWORD');
   }
+  const archived = await f.repository.read(f.identity.ownerId);
+  assert.equal(archived.access.state, 'archived');
+  assert.deepEqual(archived.access.credentials, before.access.credentials);
+  assert.deepEqual(archived.ledger, before.ledger);
+  assert.deepEqual(archived.access.sessions, []);
+  assert.deepEqual(archived.access.grants, []);
+  assert.equal(archived.access.epoch, before.access.epoch);
+  assert.equal(archived.access.revision, before.access.revision);
+  for (const [route, input] of [['status', authenticated(f, {}, { method: 'GET' })], ['budget', authenticated(f, {}, { method: 'GET', headers: unlocked })],
+    ['login', request({ username: f.credentials.username, proof: f.credentials.proof })]]) {
+    const response = await handle(input, route);
+    assert.equal(response.status, 423);
+    assert.equal(response.jsonBody.code, 'ACCOUNT_ARCHIVED');
+  }
+  const review = new AccountReviewService(f.repository);
+  const [record] = await review.list();
+  await review.reopen({ accountId: record.accountId, archiveId: record.archiveId, expectedVersion: record.version, resolution: 'user-error' });
   assert.equal((await handle(authenticated(f, {}, { method: 'GET' }), 'status')).status, 401);
-  assert.equal((await f.repository.read(f.identity.ownerId)).ledger, null);
+  const login = await handle(request({ username: f.credentials.username, proof: f.credentials.proof }), 'login');
+  assert.equal(login.status, 200);
+  const fresh = { session: login.jsonBody };
+  const reopened = await handle(authenticated(fresh, unlockInput(f.credentials.proof)), 'unlock');
+  assert.equal(reopened.status, 200);
+  const restored = await handle(authenticated(fresh, {}, { method: 'GET', headers: { 'x-budget-unlock': reopened.jsonBody.unlockToken } }), 'budget');
+  assert.equal(restored.status, 200);
+  assert.deepEqual(restored.jsonBody.payload, payload);
+  assert.deepEqual((await f.repository.read(f.identity.ownerId)).ledger, before.ledger);
 });
