@@ -21,3 +21,18 @@ test('each bucket projects only outstanding amounts through its own last payday'
   assert.deepEqual(result.get('fun'), { balance: 70000n, asOf: new Date(2027, 2, 15) });
   assert.deepEqual(result.get('trip'), { balance: 1500n, asOf: new Date(2027, 2, 5) });
 });
+
+test('December Home shows the January Europe plan separately from savings', () => {
+  const now = new Date(2026, 11, 23);
+  const ledger = emptyLedger(now);
+  const january = newMonth('2027-01');
+  january.paySchedule.days = [1, 14];
+  ledger.months.push(january);
+  ledger.savingsBuckets.push({ id: 'eu', name: 'Europe', target: '5000', isActive: true });
+  january.periods[0]!.budgeted.bucketEntries.push({ id: 'eu', name: 'Europe', contribution: '300', withdrawal: '' });
+  const balances = bucketBalances(ledger);
+  const projected = bucketProjections(ledger, balances, now).get('eu');
+  assert.equal(balances.get('eu'), 0n);
+  assert.equal(projected?.balance, 30000n);
+  assert.equal(projected?.asOf.toLocaleDateString('en-GB'), '01/01/2027');
+});

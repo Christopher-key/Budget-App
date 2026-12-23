@@ -56,3 +56,21 @@ jobs:
           if [ -n "$WEBSITE_URL" ]; then
             printf 'Website: %s\n' "$WEBSITE_URL" >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Verify production serves the tested website
+        if: steps.policy.outputs.ready == 'true'
+        run: |
+          site=https://lively-ground-0c67cac10.6.azurestaticapps.net
+          verify_file() {
+            curl -fsS --max-time 15 "$site/$1" -o "$RUNNER_TEMP/live-file" &&
+              cmp -s "$RUNNER_TEMP/live-file" "web/dist/${1:-index.html}"
+          }
+          for attempt in {1..12}; do
+            if verify_file "" && verify_file "$(echo web/dist/assets/app-*.js | cut -d/ -f3-)" &&
+              verify_file "$(echo web/dist/assets/app-*.css | cut -d/ -f3-)"; then
+              echo "Production HTML, JavaScript and CSS match the build."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Production files could not be verified."
+          exit 1

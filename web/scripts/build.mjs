@@ -22,14 +22,16 @@ if (mode === 'preview') {
   if (template.split(entry).length !== 2 || !template.includes('</head>')) {
     throw new Error('The website template must contain one application entry and a closing head tag.');
   }
-  const html = template.replace(entry, '<script type="module" src="/assets/app.js"></script>')
+  let html = template.replace(entry, '<script type="module" src="/assets/app.js"></script>')
     .replace('</head>', '<link rel="stylesheet" href="/assets/app.css"/></head>');
-  await writeFile(join(output, 'index.html'), html);
+
 
   const options = {
     absWorkingDir: root,
     entryPoints: ['src/main.tsx'],
-    outfile: join(output, 'assets/app.js'),
+    outdir: join(output, 'assets'),
+    entryNames: mode === 'build' ? 'app-[hash]' : 'app',
+    metafile: true,
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -40,8 +42,16 @@ if (mode === 'preview') {
     define: { 'process.env.NODE_ENV': JSON.stringify(mode === 'build' ? 'production' : 'development') },
     logLevel: 'info',
   };
-  if (mode === 'build') await build(options);
-  else {
+  if (mode === 'build') {
+    const result = await build(options);
+    for (const ext of ['js', 'css']) {
+      const file = Object.keys(result.metafile.outputs).find(path => path.endsWith('.' + ext));
+      if (!file) throw new Error('Missing production asset: ' + ext);
+      html = html.replace('/assets/app.' + ext, '/assets/' + file.split('/').pop());
+    }
+  }
+  await writeFile(join(output, 'index.html'), html);
+  if (mode === 'dev') {
     const server = await context(options);
     await server.watch();
     const address = await server.serve({ servedir: output, fallback: join(output, 'index.html'), host: '127.0.0.1', port: 5173 });
