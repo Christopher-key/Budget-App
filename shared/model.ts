@@ -130,6 +130,29 @@ export function bucketBalances(ledger: Ledger): Map<string, bigint> {
   return balances;
 }
 
+export function bucketProjections(ledger: Ledger, balances: Map<string, bigint>, now = new Date()) {
+  const projections = new Map<string, { balance: bigint; asOf: Date }>();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  for (const month of ledger.months) for (const window of windows(month)) {
+    const day = window.payDay ?? window.startDay;
+    const date = new Date(month.id + '-' + String(day).padStart(2, '0') + 'T00:00:00');
+    const period = month.periods[window.index];
+    if (!period || date <= today) continue;
+    for (const entry of period.budgeted.bucketEntries) {
+      const actual = period.realistic.bucketEntries.find(item => item.id === entry.id);
+      const added = actual?.contribution.trim() ? 0n : amount(entry.contribution);
+      const used = actual?.withdrawal.trim() ? 0n : amount(entry.withdrawal);
+      if (!added && !used) continue;
+      const previous = projections.get(entry.id);
+      projections.set(entry.id, {
+        balance: (previous?.balance ?? balances.get(entry.id) ?? 0n) + added - used,
+        asOf: previous && previous.asOf > date ? previous.asOf : date,
+      });
+    }
+  }
+  return projections;
+}
+
 function addInput(first: string, second: string): string {
   return blank(first) && blank(second) ? '' : moneyText(amount(first) + amount(second));
 }

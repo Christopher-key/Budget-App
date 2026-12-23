@@ -112,7 +112,7 @@ small, .small { font-size: .78rem; line-height: 1.65; }
 .summary-card dt { color: var(--muted); }
 .summary-card dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .bucket-preview { padding-top: 5px; padding-bottom: 5px; }
-.bucket-preview > div { display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: 52px; padding: 12px 0; font-size: .8rem; }
+.bucket-preview > div { display: grid; overflow-wrap: anywhere; gap: 4px; min-height: 52px; padding: 12px 0; font-size: .8rem; }
 .bucket-preview > div + div { border-top: 1px solid var(--line); }
 .bucket-preview strong { font-size: .8rem; font-weight: 600; }
 .bucket-preview > p { font-size: .78rem; padding: 16px 0; margin: 0; }

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { BudgetPlan, Ledger, PayFrequency, ReportedExpense, SavingsBucket } from '../../shared/contracts.js';
-import { applySchedule, bucketBalances, categoryWarnings, formatMoney, monthId, monthSummary, moneyText, newMonth, parseMoney, summary, transactionsIn, validateLedger, windows } from '../../shared/model.js';
+import { applySchedule, bucketBalances, bucketProjections, categoryWarnings, formatMoney, monthId, monthSummary, moneyText, newMonth, parseMoney, summary, transactionsIn, validateLedger, windows } from '../../shared/model.js';
 import { estimateMonthlyDividend, parseAnnualRate, type AnnualRateType } from '../../shared/interest.js';
 import { applyExpenseCategoriesToMonth, monthExpenseCategories } from '../../shared/categories.js';
 import { exportWorkbook } from '../../shared/xlsx.js';
@@ -49,9 +49,20 @@ function Overview({ ledger }: { ledger: Ledger }) {
   const actual = summary(month.periods[window.index].realistic, transactionsIn(month, window));
   const planned = summary(month.periods[window.index].budgeted);
   const balances = bucketBalances(ledger), warnings = categoryWarnings(month, window);
+  const projections = bucketProjections(ledger, balances);
   const savings = ledger.months.reduce((sum, m) => { const s = monthSummary(m, 'realistic'); return sum + s.savings - s.withdrawn; }, 0n);
   const hour = useGreetingHour();
-  return <><div className="page-heading home-heading"><div><p className="eyebrow">{fullMonth(month.id)}</p><h1>Good {hour < 12 ? 'morning' : hour < 17 ? 'afternoon' : 'evening'}<span className="accent">.</span></h1><p className="muted">A little clarity for your money.</p></div><div className="home-heading-details"><TimeOfDayAccent hour={hour} animate={ledger.animationsEnabled ?? true}/><span className="period-chip">Days {window.title}</span></div></div>{warnings.length > 0 && <section className={`warning ${warnings.some(w => w.level !== 'approaching') ? 'danger' : ''}`}><h3>Pay-period budget warning</h3>{warnings.map(w => <div key={w.category}><span>{w.category} budget left</span><strong>{formatMoney(w.remaining)}</strong></div>)}</section>}<section className="card bucket-preview">{ledger.savingsBuckets.filter(b => b.isActive).map(b => <div key={b.id}><strong>{b.name}</strong><span className={(balances.get(b.id) ?? 0n) < 0n ? 'negative' : ''}>{formatMoney(balances.get(b.id) ?? 0n)} <span className="muted">/ {formatMoney(amount(b.target))}</span></span></div>)}{!ledger.savingsBuckets.some(b => b.isActive) && <p className="muted">Your next big goal starts with a savings bucket. Add one in Savings &amp; Payoffs.</p>}</section><PaymentPreview ledger={ledger} monthID={month.id}/><section className="savings-hero"><div><p className="eyebrow">Total savings</p><h2 className={savings < 0n ? 'negative' : ''}>{formatMoney(savings)}</h2><p>Across your general savings and every bucket.</p></div><div className="savings-art" aria-hidden="true"><svg viewBox="0 0 48 48" focusable="false"><path d="M12 36 36 12M14 12h22v22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/></svg></div></section><div className="section-heading"><h2>Your current pay period</h2><span className="muted">{frequencyName(month.paySchedule.frequency)} · Days {window.title}</span></div><div className="two-columns"><Summary title="Realistic" data={actual}/><Summary title="Budgeted" data={planned}/></div></>;
+  return <><div className="page-heading home-heading"><div><p className="eyebrow">{fullMonth(month.id)}</p><h1>Good {hour < 12 ? 'morning' : hour < 17 ? 'afternoon' : 'evening'}<span className="accent">.</span></h1><p className="muted">A little clarity for your money.</p></div><div className="home-heading-details"><TimeOfDayAccent hour={hour} animate={ledger.animationsEnabled ?? true}/><span className="period-chip">Days {window.title}</span></div></div>{warnings.length > 0 && <section className={`warning ${warnings.some(w => w.level !== 'approaching') ? 'danger' : ''}`}><h3>Pay-period budget warning</h3>{warnings.map(w => <div key={w.category}><span>{w.category} budget left</span><strong>{formatMoney(w.remaining)}</strong></div>)}</section>}<section className="card bucket-preview">{ledger.savingsBuckets.filter(b => b.isActive).map(b => {
+    const projection = projections.get(b.id);
+    const saved = balances.get(b.id) ?? 0n;
+    return <div key={b.id}>
+      <strong>{b.name}</strong>
+      <span>
+        <span className={saved < 0n ? 'negative' : ''}>{formatMoney(saved)} saved</span>
+        {projection && <> · <b>{formatMoney(projection.balance)} est. as of {projection.asOf.toLocaleDateString('en-GB')}</b></>}
+      </span>
+    </div>;
+  })}{!ledger.savingsBuckets.some(b => b.isActive) && <p className="muted">Your next big goal starts with a savings bucket. Add one in Savings &amp; Payoffs.</p>}</section><PaymentPreview ledger={ledger} monthID={month.id}/><section className="savings-hero"><div><p className="eyebrow">Total savings</p><h2 className={savings < 0n ? 'negative' : ''}>{formatMoney(savings)}</h2><p>Across your general savings and every bucket.</p></div><div className="savings-art" aria-hidden="true"><svg viewBox="0 0 48 48" focusable="false"><path d="M12 36 36 12M14 12h22v22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/></svg></div></section><div className="section-heading"><h2>Your current pay period</h2><span className="muted">{frequencyName(month.paySchedule.frequency)} · Days {window.title}</span></div><div className="two-columns"><Summary title="Realistic" data={actual}/><Summary title="Budgeted" data={planned}/></div></>;
 }
 function BucketAmount(plan: BudgetPlan, bucket: SavingsBucket, field: 'contribution' | 'withdrawal', value: string): BudgetPlan {
   const copy = structuredClone(plan), entry = copy.bucketEntries.find(e => e.id === bucket.id) ?? { id: bucket.id, name: bucket.name, contribution: '', withdrawal: '' };
